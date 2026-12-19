@@ -343,11 +343,10 @@ def test_a_repaired_archive_publishes_on_the_next_pass(tmp_path: Path) -> None:
 
 
 def test_an_unexpected_reconcile_failure_is_still_raised(tmp_path: Path) -> None:
-    """Only the named item faults are isolated; anything else stays fatal.
+    """Contract-level codes stay fatal; only faults in one source's data are fenced (H4).
 
-    Widening the containment to every validation error would turn a genuine
-    contract violation -- a checkpoint this reconciler cannot parse, a session
-    mismatch -- into a quietly skipped source.
+    Containing a contract violation -- a checkpoint this reconciler cannot parse,
+    a session mismatch -- would turn it into a quietly skipped source.
     """
 
     reconciler, _outbox, _stored = _two_source_recorder(tmp_path)

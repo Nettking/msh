@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from catalog.federation.errors import FederationValidationError
 from catalog.federation.incremental_recorder_publication import (
     IncrementalRecorderArchiveReconciler,
 )
@@ -572,10 +571,11 @@ def test_reconciler_rejects_invalid_first_batch_machine_id(
 
     monkeypatch.setattr(reconciler, "_read_observations", altered_observations)
 
-    with pytest.raises(FederationValidationError) as caught:
-        reconciler.reconcile()
+    # H4: the invalid batch fences its own source instead of ending the cycle.
+    result = reconciler.reconcile()
 
-    assert caught.value.code == expected_code
+    assert result.quarantine.total == 1
+    assert result.quarantine.sources[0].error_code == expected_code
     assert outbox.pending() == ()
     assert reconciler.frontier.pending(source_name="Mazak", instance_id=77)
 

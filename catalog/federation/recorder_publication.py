@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import sqlite3
 from collections.abc import Callable
@@ -18,7 +19,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from catalog.mtconnect_recorder.model import RawBatchRef, SourceCheckpoint
+from catalog.mtconnect_recorder.model import (
+    RawBatchRef,
+    SourceCheckpoint,
+    json_safe,
+)
 from catalog.mtconnect_recorder.schema_compat import (
     SUPPORTED_CHECKPOINT_SCHEMAS,
     is_supported_checkpoint_schema,
@@ -201,6 +206,28 @@ QUARANTINE_CODES = frozenset(
     }
 )
 
+#: Error code for a data-dependent failure outside the named codes (H4). Like the
+#: named codes, it fences one source instead of ending the cycle for every source.
+UNEXPECTED_PUBLICATION_ERROR = "recorder-publication-unexpected-error"
+
+#: Contract-level codes that stay fatal for the whole cycle: they describe the
+#: publication target or the recorder state, not one source's archive content.
+FATAL_RECONCILE_CODES = frozenset(
+    {
+        "recorder-session-mismatch",
+        "malformed-recorder-state",
+        "recorder-state-unavailable",
+        "unsupported-recorder-state",
+    }
+)
+
+#: Unexpected exceptions raised while turning one source's archive into
+#: publications. MtconnectProtocolError (local frontier and archive integrity),
+#: outbox and delivery failures are not listed and still end the cycle.
+_SOURCE_LOCAL_FAULTS = (KeyError, TypeError, ValueError, AttributeError)
+
+LOGGER = logging.getLogger(__name__)
+
 #: Bounded sample of quarantined sources carried in one reconcile result.
 MAX_REPORTED_QUARANTINED_SOURCES = 8
 
@@ -216,6 +243,8 @@ class RecorderReconcileResult:
     enqueued: int
     already_enqueued: int
     quarantine: QuarantineSummary = QuarantineSummary()
+    #: Batches already in the outbox whose re-derived content differs (H4).
+    divergent_existing: int = 0
 
 
 @dataclass(frozen=True)
@@ -423,6 +452,9 @@ class RecorderArchiveReconciler:
                     f"observation_file:{index}",
                     "line must contain a JSON object",
                 )
+            # Files written before M4 can hold bare NaN/Infinity tokens; publish them
+            # as explicit text rather than letting one value halt publication (H4).
+            value = json_safe(value)
             sequence = value.get("sequence")
             if isinstance(sequence, bool) or not isinstance(sequence, int):
                 raise FederationValidationError(
@@ -611,6 +643,27 @@ class RecorderArchiveReconciler:
             return "unknown"
         return field[:MAX_QUARANTINE_IDENTITY_CHARS]
 
+    def _enqueue(self, counters: dict[str, int], **kwargs: Any) -> tuple[Any, bool | None]:
+        """Enqueue one chunk; a divergent re-derivation keeps the first version (H4).
+
+        Batch identities include the raw archive digest, so the same identity with
+        different content means only derived fields changed -- for example a batch
+        rebuilt after a lost checkpoint. The version already in the outbox is the
+        one consumers may have received; raising here used to end every later
+        reconcile cycle for every source. The divergence is counted and logged.
+        """
+        try:
+            return self.queue.enqueue(**kwargs)
+        except FederationValidationError as exc:
+            if exc.code != "idempotency-conflict":
+                raise
+            counters["divergent"] = counters.get("divergent", 0) + 1
+            LOGGER.warning(
+                "kept the outbox version of %s: its re-derived content differs",
+                kwargs.get("batch_id", "unknown batch"),
+            )
+            return None, None
+
     def _reconcile_source(
         self,
         source_name: str,
@@ -736,7 +789,8 @@ class RecorderArchiveReconciler:
                     raw_last_sequence=ref.last_sequence,
                     observations=chunk,
                 )
-                _entry, created = self.queue.enqueue(
+                _entry, created = self._enqueue(
+                    counters,
                     session_id=self.target.session_id,
                     group_id=self.target.group_id,
                     dataset_id=dataset_id,
@@ -751,7 +805,7 @@ class RecorderArchiveReconciler:
                 )
                 if created:
                     counters["enqueued"] += 1
-                else:
+                elif created is not None:
                     counters["existing"] += 1
 
     def reconcile(self) -> RecorderReconcileResult:
@@ -771,9 +825,23 @@ class RecorderArchiveReconciler:
                     checkpoints[source_name],
                     counters,
                 )
-            except FederationValidationError as exc:
-                if exc.code not in QUARANTINE_CODES:
+            except (FederationValidationError, *_SOURCE_LOCAL_FAULTS) as exc:
+                # H4: a fault in one source's data fences that source only, whatever
+                # its code; contract-level codes, local integrity errors and outbox
+                # failures still end the cycle.
+                if isinstance(exc, FederationValidationError) and exc.code in FATAL_RECONCILE_CODES:
                     raise
+                if not isinstance(exc, FederationValidationError) or exc.code not in QUARANTINE_CODES:
+                    LOGGER.warning(
+                        "quarantined recorder source %s: %s",
+                        source_name,
+                        getattr(exc, "code", type(exc).__name__),
+                        exc_info=not isinstance(exc, FederationValidationError),
+                    )
+                if not isinstance(exc, FederationValidationError):
+                    exc = FederationValidationError(
+                        UNEXPECTED_PUBLICATION_ERROR, type(exc).__name__, "unexpected archive fault"
+                    )
                 # One unusable archive item used to end the whole cycle, and
                 # the next cycle failed on the same item again. Nothing after
                 # it was ever published -- not the rest of this source's
@@ -805,6 +873,7 @@ class RecorderArchiveReconciler:
             publication_chunks=counters["chunks"],
             enqueued=counters["enqueued"],
             already_enqueued=counters["existing"],
+            divergent_existing=counters.get("divergent", 0),
             quarantine=QuarantineSummary(
                 total=len(quarantined),
                 sources=tuple(quarantined[:MAX_REPORTED_QUARANTINED_SOURCES]),
@@ -1003,7 +1072,7 @@ class RecorderFederationDeliveryWorker:
                 if reconcile is not None:
                     progress.update({key: getattr(reconcile, key) for key in (
                         "scanned_batches", "eligible_batches", "publication_chunks",
-                        "enqueued", "already_enqueued",
+                        "enqueued", "already_enqueued", "divergent_existing",
                     )})
                     progress["quarantined"] = reconcile.quarantine.total
                 if delivery is not None:

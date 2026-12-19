@@ -112,6 +112,7 @@ class IncrementalRecorderArchiveReconciler(RecorderArchiveReconciler):
             "publication_chunks": result.publication_chunks,
             "enqueued": result.enqueued,
             "already_enqueued": result.already_enqueued,
+            "divergent_existing": result.divergent_existing,
             "quarantined": result.quarantine.total,
         },
     )
@@ -513,7 +514,8 @@ class IncrementalRecorderArchiveReconciler(RecorderArchiveReconciler):
                     observations=chunk,
                 )
                 self._observe_stage("outbox-enqueue", archive_source_name)
-                _entry, created = self.queue.enqueue(
+                _entry, created = self._enqueue(
+                    counters,
                     session_id=self.target.session_id,
                     group_id=self.target.group_id,
                     dataset_id=dataset_id,
@@ -526,7 +528,7 @@ class IncrementalRecorderArchiveReconciler(RecorderArchiveReconciler):
                 )
                 if created:
                     counters["enqueued"] += 1
-                else:
+                elif created is not None:
                     counters["existing"] += 1
 
             # All chunks now have a durable outbox representation (new or
