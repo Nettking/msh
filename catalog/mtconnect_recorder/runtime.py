@@ -60,6 +60,7 @@ from .parsing import (
 from .recovery_frontier import RecorderRecoveryFrontier
 from .schema_compat import CHECKPOINT_SCHEMA, LEGACY_CHECKPOINT_SCHEMAS
 from .storage import DurableRecorderStore
+from .xml_text import decode_xml_payload
 
 RESPONSE_BYTE_LIMITS = {
     "current": MAX_CURRENT_RESPONSE_BYTES,
@@ -246,7 +247,9 @@ class MtconnectClient:
                         f"MTConnect /{endpoint} response exceeds maximum {limit} bytes."
                     )
             try:
-                body = bytes(payload).decode(response.encoding or "utf-8").strip()
+                body = decode_xml_payload(
+                    bytes(payload), response.headers.get("Content-Type")
+                )
             except (LookupError, UnicodeDecodeError) as exc:
                 raise MtconnectProtocolError(
                     f"MTConnect /{endpoint} response was not valid text."

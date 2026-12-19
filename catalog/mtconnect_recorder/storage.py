@@ -130,7 +130,11 @@ class DurableRecorderStore:
         if first is None or last is None:
             raise ValueError("Observation batch does not contain sequence numbers.")
 
-        raw_bytes = xml_text.encode("utf-8")
+        # Store what the Agent sent (M1). Plain strings, from callers that never saw the
+        # response bytes, keep the previous UTF-8 re-encoding.
+        received = getattr(xml_text, "raw_bytes", None)
+        raw_bytes = received if received is not None else xml_text.encode("utf-8")
+        raw_encoding = getattr(xml_text, "encoding", "utf-8") if received is not None else "utf-8"
         raw_digest = sha256(raw_bytes).hexdigest()
         day = _observation_storage_day(batch)
         source_slug = _slug(source_name)
@@ -160,6 +164,7 @@ class DurableRecorderStore:
             "received_at": batch.observations[0].get("received_at"),
             "raw_sha256": raw_digest,
             "raw_file": str(raw_path),
+            "raw_encoding": raw_encoding,
         }
         _write_json_atomic(manifest_path, raw_manifest)
         received_at = raw_manifest["received_at"]
@@ -530,7 +535,7 @@ class DurableRecorderStore:
             raise MtconnectProtocolError(
                 f"Raw MTConnect batch checksum mismatch: {ref.raw_path}"
             )
-        return xml_bytes.decode("utf-8")
+        return _decode_archived_xml(xml_bytes, ref.manifest_path)
 
     def load_archived_probe(
         self,
@@ -683,3 +688,17 @@ class DurableRecorderStore:
         }
         _write_json_atomic(path, event_payload)
         return path
+
+
+def _decode_archived_xml(xml_bytes: bytes, manifest_path: Path) -> str:
+    """Decode an archived batch with the encoding recorded at capture (M1).
+
+    Manifests written before ``raw_encoding`` existed describe UTF-8 re-encodings.
+    """
+    encoding = "utf-8"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        encoding = str(manifest.get("raw_encoding") or "utf-8")
+    except (OSError, ValueError, AttributeError):
+        pass
+    return xml_bytes.decode(encoding).lstrip("\ufeff").strip()
