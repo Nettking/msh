@@ -874,6 +874,7 @@ class FederatedTelemetryMirror:
             )
             temporary_path = Path(temporary_name)
             states: dict[str, dict[str, Any]] = {}
+            previous_sequence: int | None = None
             output_hash = hashlib.sha256()
             output_size = 0
             row_count = 0
@@ -881,6 +882,14 @@ class FederatedTelemetryMirror:
                 with os.fdopen(descriptor, "wb") as handle:
                     for row in rows:
                         observation = json.loads(row["observation_json"])
+                        sequence = int(observation["sequence"])
+                        if previous_sequence is not None and sequence > previous_sequence + 1:
+                            # H3: the recorder archives every sequence of a batch and
+                            # batches are contiguous unless it recorded a gap, so a jump
+                            # here is a discontinuity. Like the recorder's own wide view,
+                            # start from empty state rather than carry values across it.
+                            states.clear()
+                        previous_sequence = sequence
                         machine_id = str(observation["machine_id"])
                         state = states.setdefault(machine_id, {})
                         key = _signal_key(observation)
