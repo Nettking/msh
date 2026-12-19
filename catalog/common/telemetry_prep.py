@@ -7,10 +7,15 @@ markers, coercing columns to numeric, and preparing sortable timestamp columns.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
+
+from catalog.common.timestamps import NaivePolicy, parse_timestamps
+
+LOGGER = logging.getLogger(__name__)
 
 
 def replace_unavailable(series: pd.Series) -> pd.Series:
@@ -35,24 +40,39 @@ def prepare_timestamp_column(
     drop_invalid: bool = True,
     sort: bool = True,
     reset_index: bool = False,
+    naive: NaivePolicy = "utc",
 ) -> pd.DataFrame:
-    """Parse one timestamp column and optionally drop invalid/sort rows.
+    """Parse one timestamp column and optionally drop invalid rows and sort.
 
-    Returns a copied dataframe with ``time_col`` converted via
-    ``pandas.to_datetime(errors='coerce')``.
+    Returns a copy with ``time_col`` as timezone-aware UTC, parsed by
+    :func:`catalog.common.timestamps.parse_timestamps`: every value is parsed on its
+    own, so mixed precision and row order cannot cause valid rows to be lost. The
+    parse report, including the number of rows dropped, is stored in
+    ``result.attrs["timestamp_parse"]``, and dropped rows are logged.
     """
     prepared = df.copy()
-    prepared[time_col] = pd.to_datetime(prepared[time_col], errors="coerce")
+    parsed, report = parse_timestamps(prepared[time_col], naive=naive)
+    prepared[time_col] = parsed
+    summary = report.as_dict()
+    summary["dropped_rows"] = 0
 
     if drop_invalid:
-        prepared = prepared[prepared[time_col].notna()].copy()
+        keep = prepared[time_col].notna()
+        summary["dropped_rows"] = int((~keep).sum())
+        prepared = prepared[keep].copy()
+        if summary["dropped_rows"]:
+            LOGGER.warning(
+                "dropped %d of %d rows without a valid %r timestamp",
+                summary["dropped_rows"], report.total, time_col,
+            )
 
     if sort:
-        prepared = prepared.sort_values(time_col)
+        prepared = prepared.sort_values(time_col, kind="stable")
 
     if reset_index:
         prepared = prepared.reset_index(drop=True)
 
+    prepared.attrs["timestamp_parse"] = summary
     return prepared
 
 

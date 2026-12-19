@@ -222,7 +222,7 @@ def _prepare_machine_frame(rows: list[dict[str, Any]], *, machine_name: str) -> 
     frame = pd.DataFrame(rows)
     if "timestamp" not in frame.columns and "source_timestamp" in frame.columns:
         frame["timestamp"] = frame["source_timestamp"]
-    frame["timestamp"] = pd.to_datetime(frame.get("timestamp"), errors="coerce", utc=True)
+    frame["timestamp"] = pd.to_datetime(frame.get("timestamp"), format="ISO8601", errors="coerce", utc=True)
     frame = frame.dropna(subset=["timestamp"]).sort_values("timestamp")
 
     for col in NUMERIC_HINT_COLUMNS:

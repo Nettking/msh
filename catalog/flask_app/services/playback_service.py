@@ -396,7 +396,7 @@ def _playback_index_entry_for_path(
     if missing:
         return None
     frame = frame.copy()
-    frame["timestamp"] = pd.to_datetime(frame["timestamp"], errors="coerce")
+    frame["timestamp"] = pd.to_datetime(frame["timestamp"], format="ISO8601", errors="coerce", utc=True)
     frame["machine_id"] = frame["machine_id"].astype("string").str.strip()
     frame = frame.dropna(subset=["timestamp", "machine_id"])
     frame = frame[frame["machine_id"] != ""]
@@ -627,8 +627,8 @@ def compute_playback_delay(
     Bad timestamps, non-positive deltas, or invalid speeds fall back to a short
     safe delay so playback remains usable instead of stalling the browser.
     """
-    previous = pd.to_datetime(previous_timestamp, errors="coerce", utc=True)
-    current = pd.to_datetime(current_timestamp, errors="coerce", utc=True)
+    previous = pd.to_datetime(previous_timestamp, format="ISO8601", errors="coerce", utc=True)
+    current = pd.to_datetime(current_timestamp, format="ISO8601", errors="coerce", utc=True)
     safe_fallback = fallback_delay if pd.notna(fallback_delay) and float(fallback_delay) > 0 else 0.05
     safe_max_delay = max_delay if pd.notna(max_delay) and float(max_delay) > 0 else safe_fallback
     safe_speed = float(speed) if pd.notna(speed) and float(speed) > 0 else 1.0
@@ -712,7 +712,7 @@ def prepare_playback_frame(df: pd.DataFrame) -> pd.DataFrame:
     an explicit flag column.
     """
     frame = df.copy()
-    frame["timestamp"] = pd.to_datetime(frame["timestamp"], errors="coerce")
+    frame["timestamp"] = pd.to_datetime(frame["timestamp"], format="ISO8601", errors="coerce", utc=True)
     frame["machine_id"] = frame["machine_id"].astype("string").str.strip()
     frame["state"] = frame["state"].astype("string").str.strip()
     if "intervention_candidate" not in frame.columns:
@@ -729,7 +729,7 @@ def validate_playback_frame(df: pd.DataFrame) -> PlaybackValidation:
     if missing:
         return PlaybackValidation(False, f"Missing required source columns: {', '.join(missing)}")
 
-    if not pd.to_datetime(df["timestamp"], errors="coerce").notna().any():
+    if not pd.to_datetime(df["timestamp"], format="ISO8601", errors="coerce", utc=True).notna().any():
         return PlaybackValidation(False, "'timestamp' has no parseable values.")
     if not _has_non_empty_values(df["machine_id"]):
         return PlaybackValidation(False, "'machine_id' has no non-empty values.")

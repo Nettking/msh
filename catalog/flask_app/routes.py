@@ -255,7 +255,7 @@ def _load_telemetry_cache_exploration_frame(window_start: str, window_end: str) 
 
 
 def _serialize_playback_timestamp(series: pd.Series) -> pd.Series:
-    parsed = pd.to_datetime(series, errors="coerce", utc=True)
+    parsed = pd.to_datetime(series, format="ISO8601", errors="coerce", utc=True)
     return parsed.dt.strftime("%Y-%m-%dT%H:%M:%S.%f").str.slice(stop=-3) + "Z"
 
 
@@ -491,7 +491,7 @@ def playback():
                     signal_columns = default_live_signal_columns(rows)
                     field_groups = playback_field_groups([col for col in payload_frame.columns if col != "timestamp"])
                     timeline = rows.copy()
-                    timeline["timestamp"] = pd.to_datetime(timeline["timestamp"], errors="coerce")
+                    timeline["timestamp"] = pd.to_datetime(timeline["timestamp"], format="ISO8601", errors="coerce", utc=True)
                     timeline = timeline.dropna(subset=["timestamp"])
                     if not timeline.empty:
                         timeline["bucket"] = timeline["timestamp"].dt.floor("min")

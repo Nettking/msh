@@ -96,7 +96,7 @@ def read_jsonl_selected(path: Path, keep_cols: list[str]) -> pd.DataFrame:
         return pd.DataFrame(columns=keep_cols)
 
     df = pd.DataFrame(rows)
-    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+    df["timestamp"] = pd.to_datetime(df["timestamp"], format="ISO8601", errors="coerce", utc=True)
     df = df.sort_values(["timestamp", "sequence"], kind="stable").reset_index(drop=True)
     return df
 

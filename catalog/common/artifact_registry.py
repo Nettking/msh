@@ -345,7 +345,7 @@ def _build_artifact(path: Path, source_dir: str, roots: list[str]) -> DataArtifa
     timestamp_max = None
     day_count = None
     if "timestamp" in frame.columns and not frame.empty:
-        ts = pd.to_datetime(frame["timestamp"], errors="coerce")
+        ts = pd.to_datetime(frame["timestamp"], format="ISO8601", errors="coerce", utc=True)
         if ts.notna().any():
             timestamp_min = str(ts.min())
             timestamp_max = str(ts.max())

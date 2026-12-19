@@ -128,7 +128,7 @@ def _load_signal_frame(data_dir: Path, source_filter: str) -> pd.DataFrame:
     if not rows:
         return pd.DataFrame()
     frame = pd.DataFrame(rows)
-    frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
+    frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, format="ISO8601", errors="coerce")
     frame = frame.dropna(subset=["timestamp", "value"])
     return frame.sort_values(["source", "machine_id", "point_id", "channel", "timestamp"]).reset_index(drop=True)
 

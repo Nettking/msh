@@ -507,7 +507,7 @@ def _coerce_telemetry_frame(frame: pd.DataFrame) -> pd.DataFrame:
         if field not in frame.columns:
             frame[field] = pd.NA
     frame = frame.loc[:, list(TELEMETRY_FIELDS)].copy()
-    frame["timestamp"] = pd.to_datetime(frame["timestamp"], errors="coerce", utc=True)
+    frame["timestamp"] = pd.to_datetime(frame["timestamp"], format="ISO8601", errors="coerce", utc=True)
     for field in STRING_FIELDS:
         frame[field] = frame[field].astype("string")
     for field in NUMERIC_FIELDS:

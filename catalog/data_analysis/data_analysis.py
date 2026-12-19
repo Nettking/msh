@@ -135,7 +135,7 @@ def dataset_audit(df):
         return result
 
     df = df.copy()
-    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+    df["timestamp"] = pd.to_datetime(df["timestamp"], format="ISO8601", errors="coerce", utc=True)
     result["timestamp_ok"] = df["timestamp"].notna().all()
 
     df = prepare_timestamp_column(df, time_col="timestamp", drop_invalid=False, sort=True, reset_index=True)
