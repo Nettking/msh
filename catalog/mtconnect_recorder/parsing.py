@@ -8,8 +8,6 @@ from xml.etree import ElementTree as ET
 
 from .limits import MAX_OBSERVATIONS_PER_BATCH, MAX_SEQUENCE_SPAN
 from .model import (
-    ambiguous_data_item_ids,
-    signal_key,
     MtconnectProtocolError,
     ParsedBatch,
     ProbeModel,
@@ -21,6 +19,8 @@ from .model import (
     _local_name,
     _try_number,
     _utc_now,
+    ambiguous_data_item_ids,
+    signal_key,
 )
 
 
@@ -325,7 +325,11 @@ def parse_streams(
             "observation_type": observation_type,
             "type": metadata.get("type") or observation_type,
             "sub_type": metadata.get("sub_type"),
-            "value": _try_number(native_value, allow_exponent=category == "SAMPLE"),
+            "value": _try_number(
+                native_value,
+                allow_exponent=category == "SAMPLE",
+                allow_leading_zeros=category == "SAMPLE",
+            ),
             "native_value": native_value,
             "unit": metadata.get("units"),
             "units": metadata.get("units"),

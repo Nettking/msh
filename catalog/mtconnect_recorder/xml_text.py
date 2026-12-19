@@ -2,8 +2,8 @@
 
 The decoding follows RFC 7303 and the XML specification, in this order:
 
-1. an explicit ``charset`` parameter in the HTTP ``Content-Type`` header;
-2. a byte-order mark;
+1. a byte-order mark (RFC 7303 gives it precedence over the charset parameter);
+2. an explicit ``charset`` parameter in the HTTP ``Content-Type`` header;
 3. the ``encoding`` attribute of the XML declaration;
 4. UTF-8.
 
@@ -46,6 +46,17 @@ class ReceivedXml(str):
         value.encoding_source = encoding_source
         return value
 
+    def __reduce__(self) -> tuple:
+        # copy.copy() and pickle keep the received bytes instead of failing.
+        return (
+            _restore_received_xml,
+            (str(self), self.raw_bytes, self.encoding, self.encoding_source),
+        )
+
+
+def _restore_received_xml(text: str, raw_bytes: bytes, encoding: str, encoding_source: str) -> ReceivedXml:
+    return ReceivedXml(text, raw_bytes=raw_bytes, encoding=encoding, encoding_source=encoding_source)
+
 
 def charset_from_content_type(content_type: str | None) -> str | None:
     if not content_type:
@@ -56,12 +67,12 @@ def charset_from_content_type(content_type: str | None) -> str | None:
 
 def detect_xml_encoding(payload: bytes, content_type: str | None = None) -> tuple[str, str]:
     """Return ``(codec name, source)`` for ``payload`` without decoding it."""
-    charset = charset_from_content_type(content_type)
-    if charset:
-        return codecs.lookup(charset).name, "http-charset"
     for bom, name in _BOMS:
         if payload.startswith(bom):
             return name, "byte-order-mark"
+    charset = charset_from_content_type(content_type)
+    if charset:
+        return codecs.lookup(charset).name, "http-charset"
     declared = _DECLARATION.match(payload[:512])
     if declared:
         return codecs.lookup(declared.group(1).decode("ascii")).name, "xml-declaration"

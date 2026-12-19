@@ -27,7 +27,6 @@ import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from hashlib import sha256
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -48,13 +47,24 @@ from .limits import (
     MAX_PROBE_RESPONSE_BYTES,
     MAX_SAMPLE_RESPONSE_BYTES,
 )
-from .model import ParsedBatch, ProbeModel, _slug, _utc_now, _write_bytes_atomic
+from .model import (
+    ParsedBatch,
+    ProbeModel,
+    _slug,
+    _utc_now,
+    _write_bytes_atomic,
+    json_safe,
+)
 from .schema_compat import (
     CHECKPOINT_SCHEMA,
     PROBE_MANIFEST_SCHEMA,
     RAW_BATCH_MANIFEST_SCHEMA,
 )
-from .storage import _confined_storage_path, _observation_storage_day
+from .storage import (
+    _confined_storage_path,
+    _observation_storage_day,
+    raw_archive_digest,
+)
 
 RESOURCE_PRESSURE_RETRY_SECONDS = 1.0
 RECORDER_DATA_TRANSACTION_INODES = 32
@@ -183,10 +193,11 @@ def _json_atomic_size(payload: object) -> int:
 def _compact_json(payload: object) -> bytes:
     return (
         json.dumps(
-            payload,
+            json_safe(payload),
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
+            allow_nan=False,
         )
         + "\n"
     ).encode("utf-8")
@@ -265,6 +276,8 @@ def _raw_manifest_size(
             "received_at": batch.observations[0].get("received_at"),
             "raw_sha256": raw_sha256,
             "raw_file": str(raw_path),
+            # The longest codec name decode_xml_payload can record (M1).
+            "raw_encoding": "x" * 32,
         }
     )
 
@@ -583,7 +596,7 @@ class RecorderResourceGuard:
         completion: bool,
         raw_sha256: str | None = None,
     ) -> tuple[_Requirement, _Requirement]:
-        digest = raw_sha256 or sha256((xml_text or "").encode("utf-8")).hexdigest()
+        digest = raw_sha256 or raw_archive_digest(xml_text or "")
         pending_bytes, clear_bytes = _frontier_sizes(
             self._store,
             source_name=source_name,

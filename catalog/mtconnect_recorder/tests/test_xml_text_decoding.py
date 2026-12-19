@@ -92,6 +92,8 @@ def test_decoding_policy_order() -> None:
     assert detect_xml_encoding(declared_latin1, "text/xml; charset=utf-8") == ("utf-8", "http-charset")
     assert detect_xml_encoding(declared_latin1, "text/xml") == ("iso8859-1", "xml-declaration")
     assert detect_xml_encoding(b"\xef\xbb\xbf<a/>", None) == ("utf-8-sig", "byte-order-mark")
+    # RFC 7303: a byte-order mark wins over the charset parameter.
+    assert detect_xml_encoding("<a/>".encode("utf-16"), "text/xml; charset=utf-8") == ("utf-16", "byte-order-mark")
     assert detect_xml_encoding(b"<a/>", "text/xml") == ("utf-8", "default")
 
 
@@ -102,3 +104,29 @@ def test_invalid_bytes_and_unknown_encodings_are_rejected() -> None:
         decode_xml_payload(b"<a>\xff\xfe</a>", "application/xml")
     with pytest.raises(LookupError):
         decode_xml_payload(b'<?xml version="1.0" encoding="x-unknown-9"?><a/>', None)
+
+
+def test_received_text_survives_copy_and_pickle() -> None:
+    import copy
+    import pickle
+
+    from catalog.mtconnect_recorder.xml_text import decode_xml_payload
+
+    original = decode_xml_payload(b"<a>\xc3\x98</a>\n", "text/xml")
+    for clone in (copy.copy(original), pickle.loads(pickle.dumps(original))):
+        assert clone == original and clone.raw_bytes == original.raw_bytes
+
+
+def test_tampered_manifest_encoding_is_a_protocol_error(tmp_path) -> None:
+    from catalog.mtconnect_recorder.model import MtconnectProtocolError
+    from catalog.mtconnect_recorder.xml_text import decode_xml_payload
+
+    received = decode_xml_payload(_streams().encode("utf-8"), "text/xml")
+    batch = parsing.parse_streams(received, source_name="s", probe=None, received_at="2026-12-01T08:00:01Z")
+    store = DurableRecorderStore(tmp_path)
+    ref = store.store_raw_batch(source_name="s", requested_from=1, xml_text=received, batch=batch)
+    manifest = json.loads(ref.manifest_path.read_text(encoding="utf-8"))
+    manifest["raw_encoding"] = "x-unknown-codec"
+    ref.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(MtconnectProtocolError):
+        store.read_raw_batch(ref)

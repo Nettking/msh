@@ -17,7 +17,6 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import date
-from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +28,12 @@ from .model import (
     _utc_now,
     _write_json_atomic,
 )
-from .storage import DurableRecorderStore, _confined_storage_path, _observation_storage_day
+from .storage import (
+    DurableRecorderStore,
+    _confined_storage_path,
+    _observation_storage_day,
+    raw_archive_digest,
+)
 
 RECOVERY_FRONTIER_SCHEMA = "fcp.mtconnect.raw_recovery_frontier.v1"
 RECOVERY_FRONTIER_FILENAME = ".recovery-frontier.json"
@@ -101,7 +105,7 @@ class RecorderRecoveryFrontier:
         last = batch.last_observation_sequence
         if first is None or last is None:
             raise ValueError("Recovery batch does not contain sequence numbers.")
-        digest = sha256(xml_text.encode("utf-8")).hexdigest()
+        digest = raw_archive_digest(xml_text)  # M1: the digest that names the archive
         day = _observation_storage_day(batch)
         manifest_name = (
             f"seq-{first}-{last}-next-{batch.header.next_sequence}-"

@@ -81,3 +81,18 @@ def test_every_written_line_is_strict_json(tmp_path: Path, store_type: type) -> 
         for line in path.read_text(encoding="utf-8").splitlines():
             _strict(line)
     assert _strict(wide.read_text(encoding="utf-8").splitlines()[-1])["Old"] == "NaN"
+
+
+def test_sample_values_with_leading_zeros_are_numbers() -> None:
+    doc = (
+        _doc()
+        .replace(">12.5</Load>", ">0012.500</Load>")
+        .replace(">1.5E-3</Load>", ">007</Load>")
+        .replace(">NaN</Load>", ">-00.5E1</Load>")
+    )
+    batch = parsing.parse_streams(doc, source_name="s", probe=None, received_at="2026-12-19T12:00:00Z")
+    values = {r["data_item_id"]: (r["native_value"], r["value"]) for r in batch.observations}
+    assert values["s4"] == ("0012.500", 12.5)
+    assert values["s1"] == ("007", 7)
+    assert values["s2"] == ("-00.5E1", -5.0)
+    assert values["p1"] == ("0012", "0012")

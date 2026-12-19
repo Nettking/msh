@@ -403,20 +403,28 @@ def _find_first(root: ET.Element, local_name: str) -> ET.Element | None:
 
 _DECIMAL = re.compile(r"[+-]?(?:(?:0|[1-9][0-9]*)(?:\.[0-9]*)?|\.[0-9]+)")
 _EXPONENT = re.compile(r"[+-]?(?:(?:0|[1-9][0-9]*)(?:\.[0-9]*)?|\.[0-9]+)[eE][+-]?[0-9]+")
+_PADDED_DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)")
+_PADDED_EXPONENT = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[eE][+-]?[0-9]+")
 _NON_FINITE = frozenset(
     {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}
 )
 _MAX_EXACT_JSON_INTEGER = 2**53
 
 
-def _try_number(value: str | None, *, allow_exponent: bool = True) -> Any:
+def _try_number(
+    value: str | None,
+    *,
+    allow_exponent: bool = True,
+    allow_leading_zeros: bool = False,
+) -> Any:
     """Type an observation value without losing its identity (M4).
 
-    Only canonical decimal text becomes a number. Text with leading zeros, such as
-    the program ``0012``, stays text, because ``0012`` and ``12`` are different
+    By default only canonical decimal text becomes a number. Text with leading zeros,
+    such as the program ``0012``, stays text, because ``0012`` and ``12`` are different
     identifiers. Exponent notation becomes a number only when ``allow_exponent`` is
-    true (the parser allows it for SAMPLE observations only), so an event value such
-    as ``1E5`` keeps its identity. ``NaN`` and infinities stay text, which keeps every
+    true, so an event value such as ``1E5`` keeps its identity. The parser sets both
+    flags for SAMPLE observations only: a sample is a measurement, so ``0012.500`` is
+    the number 12.5 and ``1.5E-3`` is 0.0015. ``NaN`` and infinities stay text, which keeps every
     representation valid JSON. Integers beyond 2**53 stay text, because JSON
     consumers cannot represent them exactly. The lexical form is always kept
     separately as ``native_value``.
@@ -428,12 +436,13 @@ def _try_number(value: str | None, *, allow_exponent: bool = True) -> Any:
         return ""
     if stripped.casefold() in _NON_FINITE:
         return stripped
-    if _DECIMAL.fullmatch(stripped):
+    decimal, exponent = (_PADDED_DECIMAL, _PADDED_EXPONENT) if allow_leading_zeros else (_DECIMAL, _EXPONENT)
+    if decimal.fullmatch(stripped):
         if "." not in stripped:
             number = int(stripped)
             return number if abs(number) <= _MAX_EXACT_JSON_INTEGER else stripped
         return float(stripped)
-    if allow_exponent and _EXPONENT.fullmatch(stripped):
+    if allow_exponent and exponent.fullmatch(stripped):
         number = float(stripped)
         return number if math.isfinite(number) else stripped
     return stripped
