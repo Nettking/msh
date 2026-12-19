@@ -22,28 +22,44 @@ gap records. The wide views are conveniences.
 
 - `timestamp` is the Agent's observation time, ISO 8601 / RFC 3339, UTC. If the Agent
   sent none, `timestamp` is `null` and `timestamp_missing` is `true`; the receive time is
-  never substituted.
+  never substituted. Federation accepts a `null` timestamp only together with
+  `timestamp_missing: true`.
 - `received_at` is the time the recorder received the batch. Replays keep the original
   value from the raw manifest (M2).
 - Consumers parse every value independently as ISO 8601, never with a format inferred
   from the first row. `catalog.common.timestamps.parse_timestamps` implements the policy:
-  offsets are converted to UTC, values without an offset are interpreted as UTC (or
-  rejected with `naive="reject"`), and every invalid value is counted.
+  offsets are converted to UTC, so day boundaries are UTC days; values without an offset,
+  including date-only values, are interpreted as UTC (or rejected with `naive="reject"`);
+  lower-case `t` and `z` are accepted (RFC 3339 section 5.6); and every invalid value is
+  counted. Leap seconds (`23:59:60`) cannot be represented and count as malformed. Numbers
+  are refused because their unit is ambiguous, except that a numeric column without any
+  values counts as missing.
+- Series are always parsed with an explicit `format` or `unit`. A guard test
+  (`catalog/common/tests/test_timestamp_parsing_guard.py`) fails on any `to_datetime` call
+  without one, except for an explicit list of single-value calls.
+- Recorder storage files a batch under the day of its first observation's Agent timestamp,
+  or of its receive time when the Agent sent none, never under the clock day.
 
 ## Decoding (M1)
 
-Response bytes are decoded by RFC 7303 order: HTTP `charset` parameter, byte-order mark,
-XML declaration, UTF-8. ISO-8859-1 is never assumed for `text/xml`.
+Response bytes are decoded in RFC 7303 order (section 3.2): a byte-order mark is
+authoritative when present, otherwise the HTTP `charset` parameter, otherwise the XML
+declaration, otherwise UTF-8. ISO-8859-1 is never assumed for `text/xml`. The raw archive
+keeps the received bytes and their encoding, and crash recovery identifies archived batches
+by the SHA-256 of those bytes. A raw manifest whose encoding is unknown, or does not decode
+the archived bytes, is a protocol error.
 
 ## Values (M4)
 
 - `native_value` is the exact text the Agent sent.
-- `value` is a number only for canonical decimal text. Text with leading zeros (for
-  example the program `0012`) stays text. Exponent notation is numeric for SAMPLE
-  observations only. `NaN` and infinities stay text. Integers beyond 2^53 stay text.
+- For SAMPLE observations, which are measurements, `value` is a number for any decimal or
+  exponent text, leading zeros included (`0012.500` is 12.5).
+- For other categories, `value` is a number only for canonical decimal text. Text with
+  leading zeros (for example the program `0012`) and exponent notation (`1E5`) stay text.
+- In every category `NaN` and infinities stay text, and integers beyond 2^53 stay text.
 - Numeric EVENT values such as feed override, and SAMPLE values such as spindle speed
   and load, are typed as before.
-- Every written file is strict JSON.
+- Every written file is strict JSON, compact checkpoints included.
 
 ## Signal identity (M3)
 
