@@ -1,8 +1,14 @@
 # Provenance register for `example-data/`
 
-Every data file in this directory needs an entry here. The SHA-256 ties the classification
-to the exact content, so a changed file needs a new review. `scripts/check_example_data_provenance.py`
-enforces this, and `scripts/tests/test_example_data_provenance.py` runs it in the test suite.
+Every data file in this directory, including files in subdirectories, needs an entry here,
+keyed by its path relative to this directory. Symbolic links are not allowed. The SHA-256 ties
+the classification to the exact content, so a changed file needs a new review.
+
+`scripts/check_example_data_provenance.py` enforces this. The `Example data provenance` workflow
+(`.github/workflows/example-data-provenance.yml`) runs it together with
+`scripts/tests/test_example_data_provenance.py`. The default `pytest` run collects only `catalog/`
+and does not include them; run them locally with
+`python -m pytest -o addopts= scripts/tests/test_example_data_provenance.py`.
 
 | File | SHA-256 | Origin | Classification | Classified by | Date |
 | --- | --- | --- | --- | --- | --- |

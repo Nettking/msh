@@ -1,8 +1,10 @@
 """Require a provenance entry for every file shipped in ``example-data/``.
 
-Each data file in ``example-data/`` must be listed in ``example-data/PROVENANCE.md``
-with its SHA-256, origin, classification, who classified it and when. The check binds a
-classification to exact content: if a file changes, its entry must be reviewed again.
+Each data file below ``example-data/``, including files in subdirectories, must be listed
+in ``example-data/PROVENANCE.md`` by its path relative to that directory, with its SHA-256,
+origin, classification, who classified it and when. The check binds a classification to
+exact content: if a file changes, its entry must be reviewed again. Symbolic links are
+rejected, because their targets are outside the check's control.
 
 Files listed in the register but absent from the checkout pass, because source archives
 deliberately leave some of them out.
@@ -11,6 +13,7 @@ deliberately leave some of them out.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -34,6 +37,12 @@ class Entry:
     date: str
 
 
+def _is_relative_key(name: str) -> bool:
+    """Return whether ``name`` is a relative POSIX path that stays inside the directory."""
+    parts = name.split("/")
+    return bool(name) and "\\" not in name and all(part not in ("", ".", "..") for part in parts)
+
+
 def parse_register(text: str) -> tuple[dict[str, Entry], list[str]]:
     """Parse the first Markdown table whose header starts with ``File``."""
     entries: dict[str, Entry] = {}
@@ -55,6 +64,8 @@ def parse_register(text: str) -> tuple[dict[str, Entry], list[str]]:
             problems.append(f"{REGISTER}:{number}: expected {len(COLUMNS)} columns, found {len(cells)}")
             continue
         entry = Entry(*cells)
+        if not _is_relative_key(entry.file):
+            problems.append(f"{REGISTER}:{number}: {entry.file}: file must be a relative path inside {DIRECTORY}/, using /")
         if not _SHA256.match(entry.sha256):
             problems.append(f"{REGISTER}:{number}: {entry.file}: SHA-256 must be 64 lower-case hex digits")
         if not _DATE.match(entry.date):
@@ -76,22 +87,44 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
+def data_files(directory: Path) -> tuple[list[tuple[str, Path]], list[str]]:
+    """Return the data files keyed by relative POSIX path, and a problem per symbolic link."""
+    files: list[tuple[str, Path]] = []
+    problems: list[str] = []
+    for current, dirnames, filenames in os.walk(directory, followlinks=False):
+        dirnames.sort()
+        base = Path(current)
+        for name in sorted([*dirnames, *filenames]):
+            path = base / name
+            key = path.relative_to(directory).as_posix()
+            if path.is_symlink():
+                problems.append(f"{DIRECTORY}/{key} is a symbolic link; example data must be regular files")
+            elif path.is_file() and key not in EXEMPT:
+                files.append((key, path))
+    return sorted(files), problems
+
+
 def check(root: Path) -> list[str]:
     """Return a list of problems; an empty list means the directory is compliant."""
     directory = root / DIRECTORY
+    if directory.is_symlink():
+        return [f"{DIRECTORY} is a symbolic link; example data must be regular files"]
     if not directory.is_dir():
         return []
-    data_files = sorted(p for p in directory.iterdir() if p.is_file() and p.name not in EXEMPT)
+    files, problems = data_files(directory)
     register_path = directory / REGISTER
+    if register_path.is_symlink():
+        return problems
     if not register_path.is_file():
-        return [f"{DIRECTORY}/{REGISTER} is missing"] if data_files else []
-    entries, problems = parse_register(register_path.read_text(encoding="utf-8"))
-    for path in data_files:
-        entry = entries.get(path.name)
+        return problems + ([f"{DIRECTORY}/{REGISTER} is missing"] if files else [])
+    entries, register_problems = parse_register(register_path.read_text(encoding="utf-8"))
+    problems.extend(register_problems)
+    for key, path in files:
+        entry = entries.get(key)
         if entry is None:
-            problems.append(f"{DIRECTORY}/{path.name} has no entry in {REGISTER}")
+            problems.append(f"{DIRECTORY}/{key} has no entry in {REGISTER}")
         elif sha256_of(path) != entry.sha256:
-            problems.append(f"{DIRECTORY}/{path.name} does not match the SHA-256 recorded in {REGISTER}")
+            problems.append(f"{DIRECTORY}/{key} does not match the SHA-256 recorded in {REGISTER}")
     return problems
 
 

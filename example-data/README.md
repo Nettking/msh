@@ -10,8 +10,10 @@ own synthetic inputs and do not need it. The legacy Termux sample-data seeding p
 bundled telemetry in these archives; use separately authorised inputs for that optional path.
 
 The implementation note `docs/implementation/digital_twin_from_recorder_data.md` profiles a
-separate capture. Its provenance has not been established, so it stays out of source
-archives and must not be treated as synthetic until it has been.
+separate capture. Earlier versions of this README stated that it contains identifying details
+from a production capture; that has been neither confirmed nor ruled out. Its provenance has
+not been established, so it stays out of source archives and must not be treated as synthetic,
+or as free of identifying production details, until it has been.
 
 Every new file in this directory needs an entry in `PROVENANCE.md`: origin, classification,
 who classified it, when, and its SHA-256. A recorded capture also needs documented
