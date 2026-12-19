@@ -149,6 +149,12 @@ def _fsync_directory(path: Path) -> None:
 
 
 def _signal_key(record: Mapping[str, Any]) -> str:
+    provided = record.get("signal_key")
+    if isinstance(provided, str) and provided:
+        # M3: the recorder already disambiguated and escaped this key; keep its
+        # column name so both wide views use the same identity.
+        key = _required_text(provided, "observation.signal_identity", maximum=256)
+        return f"{_SIGNAL_ESCAPE_PREFIX}{key}" if key in _SNAPSHOT_RESERVED_KEYS else key
     raw = record.get("name") or record.get("data_item_id") or record.get(
         "observation_type"
     )

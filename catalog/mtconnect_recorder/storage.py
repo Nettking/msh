@@ -27,6 +27,7 @@ from .model import (
     _write_json_atomic,
     _write_text_atomic,
     json_safe,
+    signal_key,
 )
 from .parsing import parse_probe
 from .schema_compat import (
@@ -236,12 +237,9 @@ class DurableRecorderStore:
 
     @staticmethod
     def _signal_key(record: Mapping[str, Any]) -> str:
-        return str(
-            record.get("name")
-            or record.get("data_item_id")
-            or record.get("observation_type")
-            or "unknown"
-        )
+        # M3: the parser assigns a collision-free key; records parsed before M3 get
+        # the same rules without probe-based disambiguation.
+        return str(record.get("signal_key") or signal_key(record))
 
     @staticmethod
     def _signal_value(record: Mapping[str, Any]) -> Any:

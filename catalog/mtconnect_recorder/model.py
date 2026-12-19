@@ -439,6 +439,60 @@ def _try_number(value: str | None, *, allow_exponent: bool = True) -> Any:
     return stripped
 
 
+#: Wide-row fields that a signal column must never overwrite (M3). Shared with the
+#: Federation telemetry mirror, which escapes the same names the same way.
+WIDE_RESERVED_KEYS = frozenset(
+    {
+        "schema",
+        "source",
+        "source_name",
+        "source_record_id",
+        "machine",
+        "machine_name",
+        "machine_id",
+        "agent_instance_id",
+        "sequence",
+        "timestamp",
+        "received_at",
+        "changed_data_item_id",
+        "changed_name",
+        "changed_category",
+    }
+)
+SIGNAL_ESCAPE_PREFIX = "__fcp_signal__"
+
+
+def ambiguous_data_item_ids(probe: Any) -> frozenset[str]:
+    """Data items whose name another data item of the same device also uses (M3)."""
+    if probe is None:
+        return frozenset()
+    by_name: dict[tuple[str, str], list[str]] = {}
+    for data_item_id, item in getattr(probe, "data_items", {}).items():
+        name = item.get("name")
+        if not name:
+            continue
+        device = str(item.get("device_uuid") or item.get("device_id") or item.get("device_name") or "")
+        by_name.setdefault((device, str(name)), []).append(str(data_item_id))
+    return frozenset(item for items in by_name.values() if len(items) > 1 for item in items)
+
+
+def signal_key(record: Mapping[str, Any], *, ambiguous: frozenset[str] = frozenset()) -> str:
+    """Column name of an observation in the wide views (M3).
+
+    The data item's name when it identifies one data item of the device, otherwise
+    ``name[data_item_id]``; names that would overwrite a wide-row field are escaped
+    with :data:`SIGNAL_ESCAPE_PREFIX`.
+    """
+    name = record.get("name")
+    data_item_id = record.get("data_item_id")
+    base = str(name or data_item_id or record.get("observation_type") or "unknown")
+    if name and data_item_id and str(data_item_id) in ambiguous:
+        base = f"{name}[{data_item_id}]"
+    if base in WIDE_RESERVED_KEYS or base.startswith(("federation_", SIGNAL_ESCAPE_PREFIX)):
+        return f"{SIGNAL_ESCAPE_PREFIX}{base}"
+    return base
+
+
 def json_safe(value: Any) -> Any:
     """Return ``value`` with non-finite floats replaced by their JSON-safe names.
 
