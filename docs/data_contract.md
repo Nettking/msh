@@ -96,6 +96,12 @@ batches are replayed into deterministic output paths. If the Agent ring buffer
 has already overwritten a required range, the recorder writes an explicit gap
 record instead of silently advancing.
 
+Since the December 2026 remediation, the raw archive keeps the received bytes, the
+detailed observations carry `signal_key` and, when the Agent sent no timestamp,
+`timestamp_missing`, and both wide views reset state at every discontinuity. See
+[`specs/telemetry_semantics.md`](specs/telemetry_semantics.md) for the full rules and
+which representation is authoritative.
+
 ## Normalized telemetry assumptions
 
 Shared telemetry preparation normalizes the data enough for scripts to reuse it:
