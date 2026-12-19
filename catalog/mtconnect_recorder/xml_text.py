@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import codecs
 import re
+from typing import Self
 
 _BOMS = (
     (codecs.BOM_UTF32_LE, "utf-32"),
@@ -38,7 +39,7 @@ class ReceivedXml(str):
     encoding: str
     encoding_source: str
 
-    def __new__(cls, text: str, *, raw_bytes: bytes, encoding: str, encoding_source: str) -> ReceivedXml:
+    def __new__(cls, text: str, *, raw_bytes: bytes, encoding: str, encoding_source: str) -> Self:
         value = super().__new__(cls, text)
         value.raw_bytes = bytes(raw_bytes)
         value.encoding = encoding
