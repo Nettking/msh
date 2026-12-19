@@ -48,6 +48,8 @@ from .model import (
     _utc_now,
     _write_json_atomic,
     normalize_agent_base_url,
+    preserve_corrupt_state,
+    read_state_file,
 )
 from .native_identity import runtime_identity
 from .parsing import (
@@ -606,7 +608,22 @@ class RecorderRuntime:
         register_stop_target(self)
 
     def load_state(self) -> None:
-        payload = _read_json(STATE_FILE)
+        # M2: a missing, a corrupt and an unreadable checkpoint are different
+        # situations. An unreadable one raises RecorderStateUnavailableError
+        # rather than silently triggering a full archive replay.
+        status, payload = read_state_file(STATE_FILE)
+        if status == "corrupt":
+            preserved = preserve_corrupt_state(STATE_FILE)
+            log.error(
+                "Recorder checkpoint %s is not valid JSON; preserved a copy as %s and "
+                "recovering from the durable archive.",
+                STATE_FILE,
+                preserved or "(copy failed)",
+            )
+            return
+        if status == "missing":
+            log.info("No recorder checkpoint at %s; starting from the durable archive.", STATE_FILE)
+            return
         schema = payload.get("schema")
         if schema != _CHECKPOINT_SCHEMA and schema not in _LEGACY_CHECKPOINT_SCHEMAS:
             if payload:
@@ -1168,6 +1185,8 @@ class RecorderRuntime:
                 xml_text,
                 source_name=source_name,
                 probe=probe,
+                # M2: replay keeps the original receipt time from the manifest.
+                received_at=ref.received_at,
                 max_observations=MAX_OBSERVATIONS_PER_BATCH,
                 max_sequence_span=MAX_SEQUENCE_SPAN,
             )

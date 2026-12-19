@@ -5,7 +5,9 @@ import json
 import math
 import os
 import re
+import shutil
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -256,6 +258,57 @@ def _read_json(path: Path) -> dict[str, Any]:
     except (OSError, json.JSONDecodeError):
         return {}
     return payload if isinstance(payload, dict) else {}
+
+
+class RecorderStateUnavailableError(MtconnectProtocolError):
+    """The recorder checkpoint exists but cannot be read (M2).
+
+    Starting without it would trigger a full archive replay, so the caller must
+    fail and retry instead of treating the file as absent.
+    """
+
+
+def read_state_file(
+    path: Path,
+    *,
+    attempts: int = 4,
+    delay_seconds: float = 0.25,
+) -> tuple[str, dict[str, Any]]:
+    """Read a JSON state file and say why it is empty (M2).
+
+    Returns ``("ok", payload)``, ``("missing", {})`` or ``("corrupt", {})``. A file
+    that exists but cannot be read -- for example while antivirus or backup
+    software holds a lock on Windows -- is retried with exponential backoff and
+    then raises :class:`RecorderStateUnavailableError`.
+    """
+    last_error: OSError | None = None
+    for attempt in range(max(1, attempts)):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return "missing", {}
+        except OSError as exc:
+            last_error = exc
+            if attempt + 1 < attempts:
+                time.sleep(delay_seconds * (2**attempt))
+            continue
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            return "corrupt", {}
+        return ("ok", payload) if isinstance(payload, dict) else ("corrupt", {})
+    raise RecorderStateUnavailableError(f"Recorder state {path} could not be read: {last_error}")
+
+
+def preserve_corrupt_state(path: Path) -> Path | None:
+    """Copy an unreadable-as-JSON state file aside before anything overwrites it."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    target = path.with_name(f"{path.name}.corrupt-{stamp}")
+    try:
+        shutil.copy2(path, target)
+    except OSError:
+        return None
+    return target
 
 
 def _fsync_directory(path: Path) -> None:
