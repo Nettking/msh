@@ -23,6 +23,25 @@ class MtconnectProtocolError(RuntimeError):
     """Raised when an MTConnect Agent returns an invalid or error document."""
 
 
+class RecorderIngressLimitError(MtconnectProtocolError):
+    """A response exceeds one of the recorder's finite ingress limits (H1).
+
+    The limits themselves stay fixed. The capture loop reacts by requesting fewer
+    sequences, and records a sequence that exceeds the limits on its own as an
+    explicit, attributed loss instead of retrying the same request forever.
+    """
+
+    #: Size limits a single large observation can exceed; the capture loop adapts.
+    SIZE_KINDS = frozenset({"bytes", "elements", "depth", "attributes", "text"})
+
+    def __init__(self, message: str, *, kind: str = "unspecified") -> None:
+        super().__init__(message)
+        #: ``bytes``, ``elements``, ``depth``, ``attributes``, ``text``,
+        #: ``observations`` or ``sequence_span``. Exceeding the last two means the
+        #: Agent returned more sequences than requested -- a protocol violation.
+        self.kind = kind
+
+
 @dataclass(frozen=True)
 class StreamHeader:
     instance_id: int

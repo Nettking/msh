@@ -36,8 +36,10 @@ from .limits import (
 from .model import (
     MtconnectProtocolError,
     ProbeModel,
+    RecorderIngressLimitError,
     SourceCheckpoint,
     StoredBatch,
+    StreamHeader,
     _bool_from_env,
     _float_from_env,
     _int_from_env,
@@ -55,6 +57,7 @@ from .native_identity import runtime_identity
 from .parsing import (
     parse_probe,
     parse_stream_header,
+    parse_stream_header_prefix,
     parse_streams,
     plan_sequence,
     validate_batch_continuity,
@@ -215,9 +218,10 @@ class MtconnectClient:
                 except ValueError:
                     declared_bytes = -1
                 if declared_bytes > limit:
-                    raise MtconnectProtocolError(
+                    raise RecorderIngressLimitError(
                         f"MTConnect /{endpoint} response exceeds maximum {limit} bytes "
-                        f"(declared {declared_bytes})."
+                        f"(declared {declared_bytes}).",
+                        kind="bytes",
                     )
 
             payload = bytearray()
@@ -245,8 +249,9 @@ class MtconnectClient:
                     break
                 payload.extend(chunk)
                 if len(payload) > limit:
-                    raise MtconnectProtocolError(
-                        f"MTConnect /{endpoint} response exceeds maximum {limit} bytes."
+                    raise RecorderIngressLimitError(
+                        f"MTConnect /{endpoint} response exceeds maximum {limit} bytes.",
+                        kind="bytes",
                     )
             try:
                 body = decode_xml_payload(
@@ -1259,12 +1264,69 @@ class RecorderRuntime:
                 batch.last_observation_sequence,
             )
 
+    def _current_header(self, client, *, source_name: str, checkpoint) -> StreamHeader:
+        """Return the Agent's stream header, even when /current exceeds the limits (H1).
+
+        /current is only used for its header. A very large current state -- one big
+        table, say -- used to fail every poll before any sample was requested. The
+        fallback reads just the Header of a one-sequence sample.
+        """
+        try:
+            return parse_stream_header(client.fetch_current())
+        except RecorderIngressLimitError as exc:
+            log.warning(
+                "[%s] /current exceeds a recorder ingress limit (%s); reading the header of a one-sequence sample",
+                source_name,
+                exc,
+            )
+        start = checkpoint.next_sequence if checkpoint is not None else 1
+        return parse_stream_header_prefix(client.fetch_sample(from_sequence=max(1, start), count=1))
+
+    def _fetch_within_limits(self, client, *, source_name: str, expected: int, probe):
+        """Fetch and parse from ``expected``, halving the count on ingress limits (H1).
+
+        Returns ``(sample_xml, batch)``, or ``None`` when sequence ``expected`` alone
+        exceeds the limits. The limits are never raised or bypassed.
+        """
+        count = BATCH_SIZE
+        while True:
+            try:
+                sample_xml = client.fetch_sample(from_sequence=expected, count=count)
+                batch = parse_streams(
+                    sample_xml,
+                    source_name=source_name,
+                    probe=probe,
+                    max_observations=MAX_OBSERVATIONS_PER_BATCH,
+                    max_sequence_span=MAX_SEQUENCE_SPAN,
+                )
+                return sample_xml, batch
+            except RecorderIngressLimitError as exc:
+                if exc.kind not in RecorderIngressLimitError.SIZE_KINDS:
+                    # More observations or sequences than requested: the Agent
+                    # ignored ``count``. That is a protocol violation, not a large
+                    # observation, so nothing is skipped or recorded as lost.
+                    raise
+                if count == 1:
+                    log.warning(
+                        "[%s] sequence %s alone exceeds a recorder ingress limit (%s); recording it as lost",
+                        source_name,
+                        expected,
+                        exc,
+                    )
+                    return None
+                count = max(1, count // 2)
+                log.info(
+                    "[%s] /sample from %s exceeds a recorder ingress limit; retrying with count=%s",
+                    source_name,
+                    expected,
+                    count,
+                )
+
     def capture_source(self, source_name: str, base_url: str) -> CaptureResult:
         try:
             client = MtconnectClient(base_url, timeout=REQUEST_TIMEOUT)
-            current_xml = client.fetch_current()
-            current_header = parse_stream_header(current_xml)
             checkpoint = self.checkpoints.get(source_name)
+            current_header = self._current_header(client, source_name=source_name, checkpoint=checkpoint)
 
             # Recover any raw batch that reached disk before a previous crash.
             if checkpoint is not None:
@@ -1398,17 +1460,31 @@ class RecorderRuntime:
                 if expected > current_header.last_sequence:
                     break
 
-                sample_xml = client.fetch_sample(
-                    from_sequence=expected,
-                    count=BATCH_SIZE,
-                )
-                batch = parse_streams(
-                    sample_xml,
+                fetched = self._fetch_within_limits(
+                    client,
                     source_name=source_name,
+                    expected=expected,
                     probe=current_probe,
-                    max_observations=MAX_OBSERVATIONS_PER_BATCH,
-                    max_sequence_span=MAX_SEQUENCE_SPAN,
                 )
+                if fetched is None:
+                    # H1: this one sequence exceeds the finite ingress limits even
+                    # when requested alone. Record it as an attributed loss and move
+                    # on instead of retrying until the Agent buffer rolls over.
+                    self.store.record_gap(
+                        source_name=source_name,
+                        instance_id=current_header.instance_id,
+                        missing_from=expected,
+                        missing_to=expected,
+                        reason="recorder_ingress_limit",
+                        agent_first_sequence=current_header.first_sequence,
+                        agent_last_sequence=current_header.last_sequence,
+                    )
+                    with self.lock:
+                        self.gaps_detected += 1
+                    expected += 1
+                    compatibility_values = {}
+                    continue
+                sample_xml, batch = fetched
 
                 if batch.header.instance_id != current_header.instance_id:
                     self.store.record_event(

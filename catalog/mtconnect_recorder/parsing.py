@@ -11,6 +11,7 @@ from .model import (
     MtconnectProtocolError,
     ParsedBatch,
     ProbeModel,
+    RecorderIngressLimitError,
     SequencePlan,
     SourceCheckpoint,
     StreamHeader,
@@ -57,6 +58,31 @@ def parse_stream_header(xml_text: str) -> StreamHeader:
     header = _find_first(root, "Header")
     if header is None:
         raise MtconnectProtocolError("MTConnect document did not contain Header.")
+    return _stream_header_from_element(header)
+
+
+def parse_stream_header_prefix(xml_text: str, *, chunk_chars: int = 65536) -> StreamHeader:
+    """Read only the leading Header of a stream document (H1).
+
+    Used when the whole document exceeds the structural budget, for example a
+    /current response that carries a very large table. Parsing stops at the end of
+    the Header element, so the rest of the document is never turned into a tree.
+    """
+    parser = ET.XMLPullParser(events=("start", "end"))
+    for offset in range(0, len(xml_text), chunk_chars):
+        parser.feed(xml_text[offset : offset + chunk_chars])
+        for event, element in parser.read_events():
+            name = _local_name(element.tag)
+            if event == "start" and name == "MTConnectError":
+                raise MtconnectProtocolError("MTConnect Agent returned an error document.")
+            if event == "end" and name == "Header":
+                return _stream_header_from_element(element)
+            if event == "start" and name == "Streams":
+                raise MtconnectProtocolError("MTConnect document did not contain Header.")
+    raise MtconnectProtocolError("MTConnect document did not contain Header.")
+
+
+def _stream_header_from_element(header: ET.Element) -> StreamHeader:
     required = ("instanceId", "firstSequence", "lastSequence", "nextSequence")
     missing = [name for name in required if header.attrib.get(name) is None]
     if missing:
@@ -223,9 +249,10 @@ def parse_streams(
         _iter_stream_observations(root)
     ):
         if ordinal >= max_observations:
-            raise MtconnectProtocolError(
+            raise RecorderIngressLimitError(
                 "MTConnect response contained more than "
-                f"{max_observations} observations."
+                f"{max_observations} observations.",
+                kind="observations",
             )
         attributes = dict(element.attrib)
         sequence_raw = attributes.get("sequence")
@@ -241,9 +268,10 @@ def parse_streams(
                 sequence if last_sequence is None else max(last_sequence, sequence)
             )
             if last_sequence - first_sequence + 1 > max_sequence_span:
-                raise MtconnectProtocolError(
+                raise RecorderIngressLimitError(
                     "MTConnect response sequence span exceeds maximum "
-                    f"{max_sequence_span}."
+                    f"{max_sequence_span}.",
+                    kind="sequence_span",
                 )
 
         data_item_id = attributes.get("dataItemId")

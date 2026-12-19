@@ -10,7 +10,7 @@ from .limits import (
     MAX_XML_ELEMENTS,
     MAX_XML_TEXT_BYTES,
 )
-from .model import MtconnectProtocolError
+from .model import MtconnectProtocolError, RecorderIngressLimitError
 
 
 def validate_xml_budget(xml_text: str) -> None:
@@ -34,28 +34,32 @@ def validate_xml_budget(xml_text: str) -> None:
                 element_count += 1
                 depth += 1
                 if element_count > MAX_XML_ELEMENTS:
-                    raise MtconnectProtocolError(
+                    raise RecorderIngressLimitError(
                         "MTConnect XML exceeds the finite element-count limit "
-                        f"of {MAX_XML_ELEMENTS}."
+                        f"of {MAX_XML_ELEMENTS}.",
+                        kind="elements",
                     )
                 if depth > MAX_XML_DEPTH:
-                    raise MtconnectProtocolError(
+                    raise RecorderIngressLimitError(
                         "MTConnect XML exceeds the finite nesting-depth limit "
-                        f"of {MAX_XML_DEPTH}."
+                        f"of {MAX_XML_DEPTH}.",
+                        kind="depth",
                     )
                 if len(element.attrib) > MAX_XML_ATTRIBUTES_PER_ELEMENT:
-                    raise MtconnectProtocolError(
+                    raise RecorderIngressLimitError(
                         "MTConnect XML element exceeds the finite attribute-count "
-                        f"limit of {MAX_XML_ATTRIBUTES_PER_ELEMENT}."
+                        f"limit of {MAX_XML_ATTRIBUTES_PER_ELEMENT}.",
+                        kind="attributes",
                     )
                 continue
 
             text_bytes += len((element.text or "").encode("utf-8"))
             text_bytes += len((element.tail or "").encode("utf-8"))
             if text_bytes > MAX_XML_TEXT_BYTES:
-                raise MtconnectProtocolError(
+                raise RecorderIngressLimitError(
                     "MTConnect XML exceeds the finite text-content limit "
-                    f"of {MAX_XML_TEXT_BYTES} bytes."
+                    f"of {MAX_XML_TEXT_BYTES} bytes.",
+                    kind="text",
                 )
             element.clear()
             depth -= 1
