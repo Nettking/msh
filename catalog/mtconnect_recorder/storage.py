@@ -23,6 +23,7 @@ from .model import (
     StoredBatch,
     _slug,
     _utc_now,
+    json_safe,
     _write_bytes_atomic,
     _write_json_atomic,
     _write_text_atomic,
@@ -227,7 +228,7 @@ class DurableRecorderStore:
             f"{base_name}.ndjson",
         )
         text = "".join(
-            json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+            json.dumps(json_safe(record), ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
             for record in batch.observations
         )
         _write_text_atomic(path, text)
@@ -309,7 +310,7 @@ class DurableRecorderStore:
                 }
             )
         normalized_text = "".join(
-            json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+            json.dumps(json_safe(record), ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
             for record in snapshots
         )
         _write_text_atomic(normalized_path, normalized_text)

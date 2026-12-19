@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import threading
@@ -294,7 +295,8 @@ def _write_text_atomic(path: Path, payload: str) -> None:
 def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
     _write_text_atomic(
         path,
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        json.dumps(json_safe(payload), ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
+        + "\n",
     )
 
 
@@ -327,19 +329,56 @@ def _find_first(root: ET.Element, local_name: str) -> ET.Element | None:
     return next((element for element in root.iter() if _local_name(element.tag) == local_name), None)
 
 
-def _try_number(value: str | None) -> Any:
+_DECIMAL = re.compile(r"[+-]?(?:(?:0|[1-9][0-9]*)(?:\.[0-9]*)?|\.[0-9]+)")
+_EXPONENT = re.compile(r"[+-]?(?:(?:0|[1-9][0-9]*)(?:\.[0-9]*)?|\.[0-9]+)[eE][+-]?[0-9]+")
+_NON_FINITE = frozenset(
+    {"nan", "+nan", "-nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"}
+)
+_MAX_EXACT_JSON_INTEGER = 2**53
+
+
+def _try_number(value: str | None, *, allow_exponent: bool = True) -> Any:
+    """Type an observation value without losing its identity (M4).
+
+    Only canonical decimal text becomes a number. Text with leading zeros, such as
+    the program ``0012``, stays text, because ``0012`` and ``12`` are different
+    identifiers. Exponent notation becomes a number only when ``allow_exponent`` is
+    true (the parser allows it for SAMPLE observations only), so an event value such
+    as ``1E5`` keeps its identity. ``NaN`` and infinities stay text, which keeps every
+    representation valid JSON. Integers beyond 2**53 stay text, because JSON
+    consumers cannot represent them exactly. The lexical form is always kept
+    separately as ``native_value``.
+    """
     if value is None:
         return None
     stripped = value.strip()
     if stripped == "":
         return ""
-    try:
-        return int(stripped)
-    except ValueError:
-        try:
-            return float(stripped)
-        except ValueError:
-            return stripped
+    if stripped.casefold() in _NON_FINITE:
+        return stripped
+    if _DECIMAL.fullmatch(stripped):
+        if "." not in stripped:
+            number = int(stripped)
+            return number if abs(number) <= _MAX_EXACT_JSON_INTEGER else stripped
+        return float(stripped)
+    if allow_exponent and _EXPONENT.fullmatch(stripped):
+        number = float(stripped)
+        return number if math.isfinite(number) else stripped
+    return stripped
+
+
+def json_safe(value: Any) -> Any:
+    """Return ``value`` with non-finite floats replaced by their JSON-safe names.
+
+    Values carried over from checkpoints written before M4 may hold ``float('nan')``.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if math.isnan(value) else ("Infinity" if value > 0 else "-Infinity")
+    if isinstance(value, Mapping):
+        return {key: json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(item) for item in value]
+    return value
 
 
 def normalize_agent_base_url(url: str) -> str:

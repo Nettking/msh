@@ -19,7 +19,7 @@ from .limits import (
     MAX_COMPATIBILITY_STATE_BYTES,
     MAX_OBSERVATION_ARCHIVE_BYTES,
 )
-from .model import MtconnectProtocolError, ParsedBatch, _slug
+from .model import MtconnectProtocolError, ParsedBatch, _slug, json_safe
 from .storage import DurableRecorderStore as _BaseDurableRecorderStore
 from .storage import _confined_storage_path
 
@@ -58,7 +58,7 @@ def _write_bounded_jsonl_atomic(
         with partial.open("xb") as handle:
             for record in records:
                 encoded = (
-                    json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+                    json.dumps(json_safe(record), ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
                 ).encode("utf-8")
                 if len(encoded) > max_bytes - written:
                     raise MtconnectProtocolError(

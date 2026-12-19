@@ -285,7 +285,7 @@ def parse_streams(
             "machine_id": machine_id,
             "agent_instance_id": header.instance_id,
             "sequence": sequence,
-            "timestamp": attributes.get("timestamp") or received,
+            "timestamp": attributes.get("timestamp") or None,
             "received_at": received,
             "data_item_id": data_item_id,
             "name": attributes.get("name") or metadata.get("name"),
@@ -294,7 +294,7 @@ def parse_streams(
             "observation_type": observation_type,
             "type": metadata.get("type") or observation_type,
             "sub_type": metadata.get("sub_type"),
-            "value": _try_number(native_value),
+            "value": _try_number(native_value, allow_exponent=category == "SAMPLE"),
             "native_value": native_value,
             "unit": metadata.get("units"),
             "units": metadata.get("units"),
@@ -313,6 +313,9 @@ def parse_streams(
             "constraints": metadata.get("constraints", []),
             "probe_sha256": probe.sha256 if probe else None,
         }
+        if record["timestamp"] is None:
+            # L1: never substitute received_at for a missing Agent timestamp.
+            record["timestamp_missing"] = True
         observations.append(record)
 
     return ParsedBatch(
