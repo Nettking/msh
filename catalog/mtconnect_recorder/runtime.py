@@ -1282,13 +1282,13 @@ class RecorderRuntime:
         start = checkpoint.next_sequence if checkpoint is not None else 1
         return parse_stream_header_prefix(client.fetch_sample(from_sequence=max(1, start), count=1))
 
-    def _fetch_within_limits(self, client, *, source_name: str, expected: int, probe):
+    def _fetch_within_limits(self, client, *, source_name: str, expected: int, probe, count: int = 0):
         """Fetch and parse from ``expected``, halving the count on ingress limits (H1).
 
-        Returns ``(sample_xml, batch)``, or ``None`` when sequence ``expected`` alone
-        exceeds the limits. The limits are never raised or bypassed.
+        Returns ``(sample_xml, batch, count_used)``, or ``None`` when sequence
+        ``expected`` alone exceeds the limits. The limits are never raised or bypassed.
         """
-        count = BATCH_SIZE
+        count = max(1, min(count or BATCH_SIZE, BATCH_SIZE))
         while True:
             try:
                 sample_xml = client.fetch_sample(from_sequence=expected, count=count)
@@ -1299,7 +1299,7 @@ class RecorderRuntime:
                     max_observations=MAX_OBSERVATIONS_PER_BATCH,
                     max_sequence_span=MAX_SEQUENCE_SPAN,
                 )
-                return sample_xml, batch
+                return sample_xml, batch, count
             except RecorderIngressLimitError as exc:
                 if exc.kind not in RecorderIngressLimitError.SIZE_KINDS:
                     # More observations or sequences than requested: the Agent
@@ -1456,6 +1456,7 @@ class RecorderRuntime:
                 else {}
             )
 
+            count_hint = BATCH_SIZE
             while batches < MAX_BATCHES_PER_CYCLE and not self.stop_event.is_set():
                 if expected > current_header.last_sequence:
                     break
@@ -1465,6 +1466,7 @@ class RecorderRuntime:
                     source_name=source_name,
                     expected=expected,
                     probe=current_probe,
+                    count=count_hint,
                 )
                 if fetched is None:
                     # H1: this one sequence exceeds the finite ingress limits even
@@ -1483,8 +1485,11 @@ class RecorderRuntime:
                         self.gaps_detected += 1
                     expected += 1
                     compatibility_values = {}
+                    count_hint = 1
                     continue
-                sample_xml, batch = fetched
+                sample_xml, batch, used_count = fetched
+                # Grow back towards BATCH_SIZE after a burst instead of re-probing it.
+                count_hint = min(BATCH_SIZE, used_count * 2)
 
                 if batch.header.instance_id != current_header.instance_id:
                     self.store.record_event(
