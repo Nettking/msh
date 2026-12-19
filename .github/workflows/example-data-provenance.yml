@@ -1,0 +1,31 @@
+name: Example data provenance
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".gitattributes"
+      - "example-data/**"
+      - "scripts/check_example_data_provenance.py"
+      - "scripts/tests/test_example_data_provenance.py"
+      - ".github/workflows/example-data-provenance.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  provenance:
+    if: github.repository_id == '1033058161'
+    runs-on: [self-hosted, Linux, X64, fcp-linux-fast]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/self-hosted-python
+        with:
+          python-version: "3.12"
+      - name: Install test runner
+        run: python -m pip install pytest==9.1.1
+      - name: Test the provenance check
+        run: python -m pytest -o addopts= -q scripts/tests/test_example_data_provenance.py
+      - name: Require a provenance entry for every example-data file
+        run: python scripts/check_example_data_provenance.py

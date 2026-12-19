@@ -1,20 +1,20 @@
-# Capture distribution
+# Example data
 
-`2026-03-23.jsonl` is retained in the repository for existing local use. Its
-provenance and permission for public redistribution have not been documented,
-so the tracked `.gitattributes` excludes that capture from `git archive` source
-downloads and the ICSE publication ZIP. The separate implementation note
-`docs/implementation/digital_twin_from_recorder_data.md` contains identifying
-details from another production capture and is excluded as well. Both originals
-remain available in repository clones.
+`2026-03-23.jsonl` is synthetic example data. It contains no MSH telemetry. The researcher
+classified it as synthetic and intended for public availability on 19 December 2026. The
+classification is tied to the file's SHA-256 in [`PROVENANCE.md`](PROVENANCE.md).
 
-The reproducible ICSE component and network demonstrations generate their own
-synthetic inputs and do not require this capture. Archive users can run those
-demonstrations without access to private recordings or physical hosts. The
-legacy Termux sample-data seeding path has no bundled telemetry in these
-archives; use separately authorized inputs for that optional path.
+The file is left out of `git archive` source downloads and the ICSE publication ZIP only to
+keep them small. The reproducible ICSE component and network demonstrations generate their
+own synthetic inputs and do not need it. The legacy Termux sample-data seeding path has no
+bundled telemetry in these archives; use separately authorised inputs for that optional path.
 
-Including a recorded capture in a future public artifact requires documented
-redistribution permission and a review of identifying machine, program, tool,
-part and production-activity fields. Excluding a file from an archive does not
-remove it from Git history or establish that a repository clone is public-safe.
+The implementation note `docs/implementation/digital_twin_from_recorder_data.md` profiles a
+separate capture. Its provenance has not been established, so it stays out of source
+archives and must not be treated as synthetic until it has been.
+
+Every new file in this directory needs an entry in `PROVENANCE.md`: origin, classification,
+who classified it, when, and its SHA-256. A recorded capture also needs documented
+redistribution permission and a review of identifying machine, program, tool, part and
+production-activity fields before it is added. Leaving a file out of an archive does not
+remove it from Git history.

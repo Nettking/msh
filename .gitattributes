@@ -1,4 +1,6 @@
-# Retain the local capture, but do not redistribute telemetry without provenance.
+# Synthetic example capture with no MSH telemetry; public (classified by the researcher on
+# 2026-12-19, see example-data/PROVENANCE.md). Left out of source archives only for size.
 /example-data/2026-03-23.jsonl export-ignore
-# The analysis also contains identifiers and production details from a capture.
+# Implementation note whose provenance has not been established; kept out of source
+# archives until it has been (see example-data/README.md).
 /docs/implementation/digital_twin_from_recorder_data.md export-ignore
