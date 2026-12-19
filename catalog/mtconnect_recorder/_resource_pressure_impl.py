@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import sys
 import threading
 import time
@@ -110,6 +111,9 @@ _STORAGE_EXHAUSTION_ERRNOS = frozenset(
     for code in (getattr(errno, name, None) for name in ("ENOSPC", "EDQUOT"))
     if code is not None
 )
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _is_storage_exhaustion(exc: BaseException) -> bool:
@@ -851,6 +855,19 @@ def _apply_pause_status(
     assessment = pause.assessment
     with runtime.lock:
         source = runtime.source_status.setdefault(source_name, {"base_url": base_url})
+        previous = source.get("resource_admission") or {}
+        if previous.get("state") != "paused" or previous.get("code") != pause.code:
+            # M6: the pause used to be visible only in the status payload.
+            _LOGGER.warning(
+                "[%s] capture paused by local resource pressure (%s, level %s): %s free bytes, "
+                "%s free inodes; retrying every %s s. Primary evidence is retained.",
+                source_name,
+                pause.code,
+                assessment.level.name.lower(),
+                assessment.effective_free_bytes,
+                assessment.effective_free_inodes,
+                RESOURCE_PRESSURE_RETRY_SECONDS,
+            )
         source.update(
             {
                 "base_url": base_url,
