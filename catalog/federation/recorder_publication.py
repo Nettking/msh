@@ -224,7 +224,7 @@ FATAL_RECONCILE_CODES = frozenset(
 #: Unexpected exceptions raised while turning one source's archive into
 #: publications. MtconnectProtocolError (local frontier and archive integrity),
 #: outbox and delivery failures are not listed and still end the cycle.
-_SOURCE_LOCAL_FAULTS = (KeyError, TypeError, ValueError, AttributeError)
+_SOURCE_LOCAL_FAULTS = (KeyError, TypeError, ValueError, AttributeError, RecursionError)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -656,6 +656,9 @@ class RecorderArchiveReconciler:
             return self.queue.enqueue(**kwargs)
         except FederationValidationError as exc:
             if exc.code != "idempotency-conflict":
+                # Any other outbox refusal concerns the outbox itself, not this
+                # source's data: it must end the cycle, not fence the source (H4).
+                exc._fcp_outbox_fault = True  # type: ignore[attr-defined]
                 raise
             counters["divergent"] = counters.get("divergent", 0) + 1
             LOGGER.warning(
@@ -829,7 +832,9 @@ class RecorderArchiveReconciler:
                 # H4: a fault in one source's data fences that source only, whatever
                 # its code; contract-level codes, local integrity errors and outbox
                 # failures still end the cycle.
-                if isinstance(exc, FederationValidationError) and exc.code in FATAL_RECONCILE_CODES:
+                if isinstance(exc, FederationValidationError) and (
+                    exc.code in FATAL_RECONCILE_CODES or getattr(exc, "_fcp_outbox_fault", False)
+                ):
                     raise
                 if not isinstance(exc, FederationValidationError) or exc.code not in QUARANTINE_CODES:
                     LOGGER.warning(

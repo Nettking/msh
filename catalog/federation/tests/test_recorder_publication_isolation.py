@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from catalog.federation.errors import FederationValidationError
 
 from .test_recorder_publication_quarantine import (
@@ -80,3 +82,30 @@ def test_a_rebuilt_batch_with_divergent_content_does_not_stop_reconciliation(tmp
     assert second.quarantine.total == 0
     assert second.divergent_existing >= 1
     assert _datasets(outbox) == {DATASET["Mazak"], DATASET["Okuma"]}
+
+
+def test_a_systemic_outbox_fault_still_ends_the_cycle(tmp_path: Path, monkeypatch) -> None:
+    reconciler, _outbox, _stored = _two_source_recorder(tmp_path)
+
+    def broken_enqueue(**_kwargs):
+        raise FederationValidationError("outbox-backing-resource-changed", "outbox", "synthetic fault")
+
+    monkeypatch.setattr(reconciler.queue, "enqueue", broken_enqueue)
+    with pytest.raises(FederationValidationError) as raised:
+        reconciler.reconcile()
+    assert raised.value.code == "outbox-backing-resource-changed"
+
+
+def test_deeply_nested_data_fences_only_its_source(tmp_path: Path, monkeypatch) -> None:
+    reconciler, outbox, _stored = _two_source_recorder(tmp_path)
+    original = type(reconciler)._content
+
+    def recursive_content(self, **kwargs):
+        if kwargs["source_name"] == "Mazak":
+            raise RecursionError("synthetic")
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(type(reconciler), "_content", recursive_content)
+    result = reconciler.reconcile()
+    assert result.quarantine.sources[0].error_code == "recorder-publication-unexpected-error"
+    assert _datasets(outbox) == {DATASET["Okuma"]}

@@ -230,7 +230,12 @@ def _validate_observation(
     sequence = _non_negative_integer(value.get("sequence"), f"{field}.sequence")
     _required_text(value.get("source_record_id"), f"{field}.source_record_id")
     _required_text(value.get("machine_id"), f"{field}.machine_id")
-    _utc_text(value.get("timestamp"), f"{field}.timestamp")
+    if value.get("timestamp") is None and value.get("timestamp_missing") is True:
+        # L1: the Agent sent no timestamp. The recorder flags the observation instead
+        # of inventing one from received_at; the record itself is still valid.
+        pass
+    else:
+        _utc_text(value.get("timestamp"), f"{field}.timestamp")
     _utc_text(value.get("received_at"), f"{field}.received_at")
     category = _required_text(value.get("category"), f"{field}.category")
     if category not in {"SAMPLE", "EVENT", "CONDITION"}:
