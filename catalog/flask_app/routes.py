@@ -204,7 +204,7 @@ def _machine_day_detail_for_session(session_id: str) -> dict:
         }
 
     prepared = frame.copy()
-    prepared["date"] = pd.to_datetime(prepared["date"], errors="coerce")
+    prepared["date"] = pd.to_datetime(prepared["date"], format="ISO8601", errors="coerce")
     prepared["machine"] = prepared["machine"].astype("string").fillna("unknown").astype(str)
     prepared["value"] = pd.to_numeric(prepared["value"], errors="coerce")
     prepared = prepared.dropna(subset=["date", "value"])
@@ -331,7 +331,7 @@ def _machine_day_chart_payload(frame: pd.DataFrame) -> tuple[dict, str]:
     if not required.issubset(frame.columns):
         return {"labels": [], "series": []}, "Machine/day data is missing required columns: date, machine, value."
     prepared = frame.copy()
-    prepared["date"] = pd.to_datetime(prepared["date"], errors="coerce")
+    prepared["date"] = pd.to_datetime(prepared["date"], format="ISO8601", errors="coerce")
     prepared["machine"] = prepared["machine"].astype("string").fillna("unknown").astype(str)
     prepared["value"] = pd.to_numeric(prepared["value"], errors="coerce")
     prepared = prepared.dropna(subset=["date", "value"])

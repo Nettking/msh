@@ -301,7 +301,7 @@ def _latest_known_timestamp(artifacts: list[dict[str, Any]]) -> str | None:
     candidates = [item.get("timestamp_max") for item in artifacts if item.get("timestamp_max")]
     if not candidates:
         return None
-    parsed = pd.to_datetime(candidates, errors="coerce")
+    parsed = pd.to_datetime(candidates, format="ISO8601", errors="coerce", utc=True)
     parsed = parsed[parsed.notna()]
     if parsed.empty:
         return None

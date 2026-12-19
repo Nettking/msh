@@ -74,7 +74,7 @@ def _ensure_timeline_columns(df: pd.DataFrame) -> pd.DataFrame:
     normalized = normalized[TIMELINE_COLUMNS].copy()
     normalized["timestamp"] = pd.to_datetime(normalized["timestamp"], format="ISO8601", errors="coerce", utc=True)
     normalized = normalized[normalized["timestamp"].notna()].sort_values("timestamp")
-    normalized["date"] = pd.to_datetime(normalized["date"], errors="coerce").dt.date.fillna(
+    normalized["date"] = pd.to_datetime(normalized["date"], format="ISO8601", errors="coerce").dt.date.fillna(
         normalized["timestamp"].dt.date
     )
 

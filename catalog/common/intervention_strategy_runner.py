@@ -261,7 +261,7 @@ def _event_rows(
         return _empty_candidates()
 
     selected = df.loc[mask].copy()
-    timestamps = pd.to_datetime(selected[time_col], errors="coerce")
+    timestamps = pd.to_datetime(selected[time_col], format="ISO8601", errors="coerce", utc=True)
     machine_ids = _machine_series(selected, machine_col)
     window_seconds = float(strategy["window_seconds"])
     starts = _window_start(timestamps, previous_timestamps.loc[mask], window_seconds)
@@ -409,7 +409,7 @@ def run_strategy_definitions(
     if df.empty or time_col not in df.columns:
         return _empty_candidates()
     working = df.copy()
-    working[time_col] = pd.to_datetime(working[time_col], errors="coerce")
+    working[time_col] = pd.to_datetime(working[time_col], format="ISO8601", errors="coerce", utc=True)
     working = working[working[time_col].notna()].sort_values([machine_col, time_col] if machine_col in working.columns else [time_col])
     if working.empty:
         return _empty_candidates()
