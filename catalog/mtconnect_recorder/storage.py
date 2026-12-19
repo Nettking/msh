@@ -23,10 +23,10 @@ from .model import (
     StoredBatch,
     _slug,
     _utc_now,
-    json_safe,
     _write_bytes_atomic,
     _write_json_atomic,
     _write_text_atomic,
+    json_safe,
 )
 from .parsing import parse_probe
 from .schema_compat import (

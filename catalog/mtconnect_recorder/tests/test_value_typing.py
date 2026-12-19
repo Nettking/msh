@@ -75,7 +75,8 @@ def test_every_written_line_is_strict_json(tmp_path: Path, store_type: type) -> 
     batch = _batch()
     observations = store.store_observation_batch(source_name="s", batch=batch)
     # A float NaN carried over from a checkpoint written before the fix.
-    wide, states = store.store_normalized_batch(source_name="s", batch=batch, initial_values={"m-1": {"Old": float("nan")}})
+    carried = {"m-1": {"Old": float("nan")}}
+    wide, _states = store.store_normalized_batch(source_name="s", batch=batch, initial_values=carried)
     for path in (observations, wide):
         for line in path.read_text(encoding="utf-8").splitlines():
             _strict(line)
