@@ -6,6 +6,12 @@ Date: 2026-10-08
 
 The existing local telemetry was read without modifying it:
 
+> **Note (19 December 2026).** The researcher has classified `example-data/2026-03-23.jsonl`
+> as synthetic: it contains no MSH telemetry (see `example-data/PROVENANCE.md`). The
+> `example-data/` rows in this document therefore describe synthetic data, and totals that
+> include them combine synthetic data with `data_old/`. This note records the
+> classification only; whether the evaluation should be revised is the researcher's decision.
+
 | Source | JSONL files | Timestamped machine records | Machines |
 | --- | ---: | ---: | --- |
 | `data_old/` | 28 | 686,223 | QuickTurn, VTC |
