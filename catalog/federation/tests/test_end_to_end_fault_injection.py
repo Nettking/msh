@@ -61,6 +61,28 @@ PROBE = (
     '<Devices><Device id="machine" name="machine" uuid="machine-1"/>'
     "</Devices></MTConnectDevices>"
 )
+
+
+@pytest.fixture(autouse=True)
+def _independent_of_host_free_space(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests exercise capture and publication logic, not the host's free disk (M8).
+
+    The free-space thresholds are configured the supported way (M6, environment), and the
+    process-wide admission, which reads them once at import, is given the same values.
+    """
+    from catalog.federation import process_resource_admission
+    from catalog.federation.host_resources import PressureThresholds
+
+    monkeypatch.setenv("FCP_FREE_SPACE_CRITICAL_GIB", "1")
+    monkeypatch.setenv("FCP_FREE_SPACE_PRESSURE_GIB", "2")
+    monkeypatch.setenv("FCP_FREE_SPACE_WARNING_GIB", "3")
+    monkeypatch.setattr(
+        process_resource_admission.PROCESS_RESOURCE_ADMISSION,
+        "thresholds",
+        PressureThresholds.from_environment(),
+    )
+
+
 #: codec, byte-order mark, declared encoding, line ending, non-ASCII values
 VARIANTS = {
     "utf8-lf": ("utf-8", b"", "UTF-8", "\n", False),

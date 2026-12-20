@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import io
+import logging
 import os
 from collections.abc import Iterator
 from datetime import datetime
@@ -27,6 +28,8 @@ MAX_BASIC_METRICS_BYTES = 64 * 1024 * 1024
 MAX_BASIC_METRICS_INODES = 8
 _BASIC_METRICS_TEMP_NAMESPACE = "analysis-basic-metrics"
 _BASIC_METRICS_TEMP_TRAVERSAL_LIMIT = 256
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _fsync_directory(path: Path) -> None:
@@ -138,22 +141,31 @@ def build_basic_metrics_dataset(
 
 
 def iter_basic_metrics_rows(filtered_data_dir: Path) -> Iterator[tuple[datetime, str | None, int | None]]:
-    """Iterate compact metric rows from the derived CSV."""
+    """Iterate compact metric rows from the derived CSV.
+
+    Rows without a usable timestamp are skipped and counted, and the count is logged when
+    the iteration ends (H5).
+    """
     source = basic_metrics_path(filtered_data_dir)
-    with source.open("r", encoding="utf-8", newline="") as handle:
-        reader = csv.DictReader(handle)
-        for row in reader:
-            raw_timestamp = (row.get("timestamp") or "").strip()
-            if not raw_timestamp:
-                continue
-            try:
-                timestamp = datetime.fromisoformat(raw_timestamp)
-            except ValueError:
-                continue
-            machine = (row.get("machine") or "").strip() or None
-            raw_sequence = (row.get("sequence") or "").strip()
-            try:
-                sequence = int(raw_sequence) if raw_sequence else None
-            except ValueError:
-                sequence = None
-            yield timestamp, machine, sequence
+    skipped = 0
+    try:
+        with source.open("r", encoding="utf-8", newline="") as handle:
+            for row in csv.DictReader(handle):
+                raw_timestamp = (row.get("timestamp") or "").strip()
+                try:
+                    timestamp = datetime.fromisoformat(raw_timestamp) if raw_timestamp else None
+                except ValueError:
+                    timestamp = None
+                if timestamp is None:
+                    skipped += 1
+                    continue
+                machine = (row.get("machine") or "").strip() or None
+                raw_sequence = (row.get("sequence") or "").strip()
+                try:
+                    sequence = int(raw_sequence) if raw_sequence else None
+                except ValueError:
+                    sequence = None
+                yield timestamp, machine, sequence
+    finally:
+        if skipped:
+            LOGGER.warning("skipped %d basic-metrics row(s) without a usable timestamp in %s", skipped, source)

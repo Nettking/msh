@@ -26,6 +26,27 @@ from .test_recorder_publication_quarantine import (
     _two_source_recorder,
 )
 
+
+@pytest.fixture(autouse=True)
+def _independent_of_host_free_space(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests exercise capture and publication logic, not the host's free disk (M8).
+
+    The free-space thresholds are configured the supported way (M6, environment), and the
+    process-wide admission, which reads them once at import, is given the same values.
+    """
+    from catalog.federation import process_resource_admission
+    from catalog.federation.host_resources import PressureThresholds
+
+    monkeypatch.setenv("FCP_FREE_SPACE_CRITICAL_GIB", "1")
+    monkeypatch.setenv("FCP_FREE_SPACE_PRESSURE_GIB", "2")
+    monkeypatch.setenv("FCP_FREE_SPACE_WARNING_GIB", "3")
+    monkeypatch.setattr(
+        process_resource_admission.PROCESS_RESOURCE_ADMISSION,
+        "thresholds",
+        PressureThresholds.from_environment(),
+    )
+
+
 LOGGER_NAME = "catalog.federation.recorder_publication"
 
 
@@ -141,3 +162,28 @@ def test_a_source_fault_degrades_only_that_source_and_it_resumes_after_repair(
     assert storage.datasets == {DATASET["Mazak"], DATASET["Okuma"]}
     assert _datasets(outbox) == set()
     assert not [r for r in caplog.records if r.name == LOGGER_NAME and r.levelno >= logging.ERROR]
+
+
+def test_the_same_unexpected_error_in_every_source_fails_the_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """D8: a code or environment fault that hits every source is systemic, not two
+    source quarantines; the cycle fails with a code operators can alert on."""
+    reconciler, _outbox, _stored = _two_source_recorder(tmp_path)
+    reconciler.queue.client = _Storage()
+
+    def broken(self, **kwargs):
+        raise TypeError("synthetic code defect")
+
+    monkeypatch.setattr(type(reconciler), "_content", broken)
+    worker = RecorderFederationDeliveryWorker(
+        reconciler=reconciler, queue=reconciler.queue, poll_interval_seconds=0.01
+    )
+    caplog.set_level(logging.INFO, logger=LOGGER_NAME)
+    (report,) = _run_cycles(worker, 1, lambda _count: None)
+    assert (report.state, report.error_code, report.quarantined_sources) == (
+        "failing",
+        "recorder-publication-systemic-error",
+        0,
+    )
+    assert any("treating it as a systemic fault" in r.getMessage() for r in caplog.records)

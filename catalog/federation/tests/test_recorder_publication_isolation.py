@@ -16,6 +16,26 @@ from .test_recorder_publication_quarantine import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _independent_of_host_free_space(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests exercise capture and publication logic, not the host's free disk (M8).
+
+    The free-space thresholds are configured the supported way (M6, environment), and the
+    process-wide admission, which reads them once at import, is given the same values.
+    """
+    from catalog.federation import process_resource_admission
+    from catalog.federation.host_resources import PressureThresholds
+
+    monkeypatch.setenv("FCP_FREE_SPACE_CRITICAL_GIB", "1")
+    monkeypatch.setenv("FCP_FREE_SPACE_PRESSURE_GIB", "2")
+    monkeypatch.setenv("FCP_FREE_SPACE_WARNING_GIB", "3")
+    monkeypatch.setattr(
+        process_resource_admission.PROCESS_RESOURCE_ADMISSION,
+        "thresholds",
+        PressureThresholds.from_environment(),
+    )
+
+
 def _rewrite_lines(path: Path, change) -> None:
     lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
     path.write_text("".join(change(json.dumps(record, sort_keys=True)) + "\n" for record in lines), encoding="utf-8")

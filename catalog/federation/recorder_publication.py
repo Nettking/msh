@@ -210,6 +210,7 @@ QUARANTINE_CODES = frozenset(
 #: Error code for a data-dependent failure outside the named codes (H4). Like the
 #: named codes, it fences one source instead of ending the cycle for every source.
 UNEXPECTED_PUBLICATION_ERROR = "recorder-publication-unexpected-error"
+SYSTEMIC_PUBLICATION_ERROR = "recorder-publication-systemic-error"
 
 #: Contract-level codes that stay fatal for the whole cycle: they describe the
 #: publication target or the recorder state, not one source's archive content.
@@ -822,6 +823,7 @@ class RecorderArchiveReconciler:
             "existing": 0,
         }
         quarantined: list[QuarantinedSource] = []
+        unexpected_types: list[str] = []
         for source_name in sorted(checkpoints):
             try:
                 self._reconcile_source(
@@ -840,6 +842,7 @@ class RecorderArchiveReconciler:
                 unexpected = not isinstance(exc, FederationValidationError)
                 if unexpected:
                     original = type(exc).__name__
+                    unexpected_types.append(original)
                     exc = FederationValidationError(
                         UNEXPECTED_PUBLICATION_ERROR, original, "unexpected archive fault"
                     )
@@ -876,6 +879,18 @@ class RecorderArchiveReconciler:
                     )
                 )
 
+        if len(checkpoints) > 1 and len(unexpected_types) == len(checkpoints) and len(set(unexpected_types)) == 1:
+            # D8: one unexpected error in every source points at code or environment,
+            # not at one archive: fail the cycle instead of reporting each source degraded.
+            LOGGER.error(
+                "every recorder source failed with %s; treating it as a systemic fault",
+                unexpected_types[0],
+            )
+            raise FederationValidationError(
+                SYSTEMIC_PUBLICATION_ERROR,
+                unexpected_types[0],
+                "every source failed with the same unexpected error",
+            )
         return RecorderReconcileResult(
             scanned_batches=counters["scanned"],
             eligible_batches=counters["eligible"],
