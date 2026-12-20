@@ -190,7 +190,8 @@ def env_lines_for_plan(plan: CommandDeploymentPlan) -> list[str]:
     if plan.provider_node:
         lines.extend(
             [
-                "FCP_PROVIDER_BIND=0.0.0.0",
+                # M7: match Compose's local default for the unauthenticated API.
+                "FCP_PROVIDER_BIND=127.0.0.1",
                 "FCP_PROVIDER_PORT=11434",
                 f"FCP_PROVIDER_MODEL={config.ai_model}",
             ]

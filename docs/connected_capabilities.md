@@ -41,9 +41,23 @@ docker compose --profile provider up -d model-provider
 docker compose --profile provider down
 ```
 
-Keep port `11434` limited to a trusted LAN or VPN. A normal local Ollama endpoint does not add LAN authentication.
+### Enable a trusted peer explicitly
 
-Find the laptop's LAN IPv4 address with `ipconfig` on Windows. Test from the phone's Termux shell, replacing the example address:
+Compose and command setup default to `127.0.0.1:11434` on the provider host.
+Ollama does not authenticate requests to this port. Check both the shell and
+the project's `.env` before starting a provider. Older setup versions wrote
+`FCP_PROVIDER_BIND=0.0.0.0`. Replace this wildcard with `127.0.0.1` for local use.
+Upgrading the code alone leaves existing environment files and containers unchanged.
+
+For access from an approved peer, restrict TCP port `11434` to that peer using
+the VPN access policy or host firewall. Set `FCP_PROVIDER_BIND` to the provider's
+specific private IPv4 address, preferably its Tailscale address. A shell setting
+takes precedence over `.env`. Command setup regenerates `.env` with the loopback
+default, so make persistent edits after setup. Apply the intended binding during
+the approved service change with `docker compose --profile provider up -d model-provider`.
+Verify the host address with `docker compose port model-provider 11434`.
+
+Test from the phone's Termux shell, replacing the example address with the selected address:
 
 ```bash
 curl http://192.168.1.50:11434/api/tags
@@ -104,7 +118,7 @@ The F7.7 AI queue is bounded but process-local rather than a durable distributed
 If the FCP connection test fails:
 
 - confirm both devices are on the same trusted LAN or VPN;
-- confirm the URL uses the laptop's address, not `localhost` or `127.0.0.1`;
+- confirm the URL uses the laptop's selected private address and matches `FCP_PROVIDER_BIND`;
 - run `curl http://<laptop-ip>:11434/api/tags` from the FCP device;
 - run `docker compose --profile provider ps model-provider` on the laptop;
 - check the laptop's private-network firewall rule for TCP `11434`;

@@ -439,7 +439,10 @@ python3 -m catalog.federation.model_resource_pull \
   --target model-provider --model "${FCP_PROVIDER_MODEL:-smollm2:360m}"
 ```
 
-Port `11434` is published for the provider profile. Restrict it to a trusted LAN or VPN. The process selection alone does not grant Federation contribution authority.
+The provider publishes port `11434` on loopback by default. To allow a trusted
+peer, follow [the provider binding instructions](connected_capabilities.md#enable-a-trusted-peer-explicitly).
+Review older `.env` files for `FCP_PROVIDER_BIND=0.0.0.0` before starting a provider.
+The process selection alone does not grant Federation contribution authority.
 
 ### One-shot preparation
 
