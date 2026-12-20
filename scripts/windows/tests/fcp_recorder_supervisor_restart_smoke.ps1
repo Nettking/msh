@@ -136,6 +136,14 @@ public static class FakeRecorder
         if (joined.Contains("fcp_native_recorder_update_agent.py"))
         {
             AppendShared(log + ".agent", joined + Environment.NewLine);
+            if (joined.Contains("--mark-relaunched"))
+            {
+                string reply = Environment.GetEnvironmentVariable("FCP_FAKE_MARK");
+                if (reply == "exit") { return 1; }
+                if (reply == "malformed") { Console.WriteLine("bad"); return 0; }
+                Console.WriteLine(reply == "refuse" ? "{\"marked\":false}" : "{\"marked\":true}");
+                return 0;
+            }
             if (joined.Contains("--finalize"))
             {
                 // A scripted sequence of launch plans, one per finalize, so the
@@ -210,6 +218,7 @@ public static class FakeRecorder
             Remove-Item Env:FCP_FAKE_RECORDER_EXITS -ErrorAction SilentlyContinue
             Remove-Item Env:FCP_FAKE_RECORDER_RUNTIME -ErrorAction SilentlyContinue
             Remove-Item Env:FCP_FAKE_AGENT_PLANS -ErrorAction SilentlyContinue
+            Remove-Item Env:FCP_FAKE_MARK -ErrorAction SilentlyContinue
             Remove-Item Env:FCP_FAKE_LAUNCH_ROOT -ErrorAction SilentlyContinue
             Remove-Item Env:FCP_FAKE_BUILD_COMMIT -ErrorAction SilentlyContinue
         }
@@ -365,6 +374,15 @@ public static class FakeRecorder
     # $everStarted is never armed -- and only if child 4 was *not*, because an
     # ordinarily restarted rollback child would keep going to the fence. The
     # pre-fix supervisor ran eight children here and never reached finalize #3.
+
+    Write-Host 'Scenario 12: a refused or invalid release acknowledgement prevents launch'
+    foreach ($case in @('refuse', 'exit', 'malformed')) {
+        $env:FCP_FAKE_AGENT_PLANS = 'update'
+        $env:FCP_FAKE_MARK = $case
+        $r = Invoke-Supervisor '75,0' '0,0' @(0) 5 120 1
+        Assert-Equal "failed handoff $case exit" 5 $r.ExitCode
+        Assert-Equal "failed handoff $case children" 1 $r.Starts
+    }
 
     if ($failures.Count -gt 0) {
         Write-Host ''

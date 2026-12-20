@@ -62,7 +62,7 @@ from catalog.federation.software_trial import (
     trial_stop_applies,
     trial_stop_request,
 )
-from catalog.federation.software_update import APPROVED_BRANCH, OID_RE
+from catalog.federation.software_update import APPROVED_BRANCH, OID_RE, trial_approved
 
 from .native_identity import NONCE_RE
 from .native_trial import (
@@ -81,6 +81,7 @@ from .native_update import (
     NativeRecorderUpdatePaths,
     RecorderRuntimeStatus,
     dependency_changes,
+    git_output,
     parse_stamp,
     process_is_running,
     read_json,
@@ -254,6 +255,10 @@ class NativeRecorderTrialAgent:
                 "The running recorder is not the commit this checkout has, so "
                 "no exact known-good version could be pinned.",
             )
+        if not trial_approved(self.root, selection.target_commit):
+            raise TrialRefusedLocally(
+                "trial_not_approved", "Branch trials require a locally approved development checkout."
+            )
         tip = self.adapter.fetch_branch(selection.branch)
         if tip is None:
             raise TrialRefusedLocally(
@@ -261,10 +266,10 @@ class NativeRecorderTrialAgent:
                 f"Branch {selection.branch} could not be resolved from the "
                 "approved FCP source.",
             )
-        if not self.adapter.contains_commit(tip, selection.target_commit):
+        if tip != selection.target_commit:
             raise TrialRefusedLocally(
                 "target_not_on_branch",
-                "The requested commit is not contained in that approved branch.",
+                "The requested commit is not the current branch tip.",
             )
         if selection.target_commit == safe_commit:
             raise TrialRefusedLocally(
@@ -283,6 +288,8 @@ class NativeRecorderTrialAgent:
                     "stopped for a runtime that cannot start."
                 ),
             )
+        if not trial_approved(self.root, selection.target_commit):
+            raise TrialRefusedLocally("trial_not_approved", "Trial approval was withdrawn.")
         trial_id = new_trial_id()
         try:
             trial_root = self.worktrees.create(trial_id, selection.target_commit)
@@ -292,6 +299,8 @@ class NativeRecorderTrialAgent:
                 "The trial checkout could not be prepared; capture was not "
                 f"stopped ({type(exc).__name__}).",
             ) from exc
+        if not trial_approved(self.root, selection.target_commit):
+            raise TrialRefusedLocally("trial_not_approved", "Trial approval was withdrawn.")
         self._probe(trial_root)
         return {
             "trial_id": trial_id,
@@ -672,6 +681,9 @@ class NativeRecorderTrialAgent:
                 record, "The trial record was unusable."
             )
         head = self.worktrees.head_commit(Path(trial_root))
+        if not trial_approved(self.root, trial_commit):
+            self.journal.advance(TRIAL_FAILED, failure_reason="Trial approval was withdrawn.")
+            return self._plan_rollback(self.journal.active() or record)
         if head != trial_commit:
             # The prepared worktree is not the exact commit any more. Go back to
             # the pinned safe version rather than launch something unverified.
@@ -692,7 +704,7 @@ class NativeRecorderTrialAgent:
 
     def _plan_rollback(self, record: dict[str, Any]) -> TrialPlan:
         safe_commit = record.get("safe_commit")
-        safe_root = record.get("safe_root") or str(self.root)
+        safe_root = str(self.root)  # Always launch the host checkout we verify below.
         if not isinstance(safe_commit, str) or not OID_RE.fullmatch(safe_commit):
             return self._finish_rollback_failure(
                 record, "No exact known-good commit had been pinned."
@@ -783,6 +795,22 @@ class NativeRecorderTrialAgent:
         stage = active.get("stage")
         moment = self._now()
         if stage == TRIAL_STARTING:
+            commit = str(active.get("trial_commit") or "")
+            if not trial_approved(self.root, commit):
+                return False
+            try:
+                trial_root = self.worktrees.path_for(str(active.get("trial_id") or ""))
+                if str(trial_root) != active.get("trial_root") or trial_root.is_symlink():
+                    return False
+                if self.worktrees.head_commit(trial_root) != commit:
+                    return False
+                code, changed = git_output(
+                    trial_root, ["status", "--porcelain=v1", "--untracked-files=all"]
+                )
+                if code or changed or not trial_approved(self.root, commit):
+                    return False
+            except (OSError, RuntimeError, ValueError):
+                return False
             self.journal.advance(
                 TRIAL_VERIFYING,
                 replacement_nonce=str(process_nonce),
@@ -793,6 +821,9 @@ class NativeRecorderTrialAgent:
             )
             return True
         if stage == ROLLBACK_STARTING:
+            failure, current = self.adapter.checkout_baseline()
+            if failure is not None or not current or current != active.get("safe_commit"):
+                return False
             self.journal.advance(
                 ROLLBACK_VERIFYING,
                 rollback_nonce=str(process_nonce),

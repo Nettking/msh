@@ -52,6 +52,8 @@ HOST_REQUEST = "fed-hostrequest"
 
 
 def _paths(tmp_path: Path) -> NativeRecorderUpdatePaths:
+    (tmp_path / ".git").mkdir(exist_ok=True)
+    (tmp_path / ".git" / "msh-approved-main").write_bytes(TARGET.encode())
     paths = NativeRecorderUpdatePaths(tmp_path)
     paths.directory.mkdir(parents=True, exist_ok=True)
     return paths
@@ -91,11 +93,13 @@ def _watcher(tmp_path: Path, **changes: str) -> RecorderUpdateActivationWatcher:
         PROCESS_NONCE_ENV: NONCE,
     }
     environment.update(changes)
-    return RecorderUpdateActivationWatcher(
+    watcher = RecorderUpdateActivationWatcher(
         data_directory=tmp_path,
         environment=environment,
         pid=PID,
     )
+    watcher.repository_root = tmp_path
+    return watcher
 
 
 # --------------------------------------------------------------------------
@@ -919,3 +923,16 @@ def test_a_supervised_child_uses_the_production_root_it_was_given(
     assert production_root({PRODUCTION_ROOT_ENV: str(tmp_path / "missing")}) is None
     assert production_root({PRODUCTION_ROOT_ENV: ""}) is None
     assert production_root({}) is None
+
+
+def test_h2_correlated_stop_marker_cannot_outlive_local_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from catalog.mtconnect_recorder import federation_update
+
+    paths = _paths(tmp_path)
+    _write_pending(paths)
+    write_json_atomic(paths.activation_file, _intent())
+    monkeypatch.setattr(federation_update, "REPOSITORY_ROOT", tmp_path)
+    (tmp_path / ".git" / "msh-approved-main").unlink()
+    assert not _watcher(tmp_path).evaluate_once().accepted
