@@ -327,3 +327,35 @@ def test_repaired_migration_receipt_preserved_and_verified(tmp_path):
     assert sha256(receipt.read_bytes()).hexdigest() == digest
     receipt.write_bytes(b"{}")
     assert tool.main(args) == 3
+
+
+@pytest.mark.parametrize(
+    "field,value", [("next_sequence", 2.0), ("observation_count", True)]
+)
+def test_manifest_counts_must_be_json_integers(tmp_path, field, value):
+    worker, args, _ = _fixture(tmp_path)
+    _cycle(worker)
+    manifest = next(worker.reconciler.store.raw_root.rglob("*.manifest.json"))
+    info = json.loads(manifest.read_bytes())
+    info[field] = value
+    manifest.write_text(json.dumps(info))
+    assert tool.main(args) == 3
+
+
+def test_gap_without_a_reason_cannot_cover_missing_evidence(tmp_path):
+    worker, args, _ = _fixture(tmp_path)
+    _cycle(worker)
+    rec = worker.reconciler
+    state = json.loads(rec.checkpoint_file.read_text())
+    state["sources"]["fixture"]["next_sequence"] = 3
+    rec.checkpoint_file.write_text(json.dumps(state))
+    rec.store.record_gap(
+        source_name="fixture",
+        instance_id=1,
+        missing_from=2,
+        missing_to=2,
+        reason=" ",
+        agent_first_sequence=1,
+        agent_last_sequence=2,
+    )
+    assert tool.main(args) == 3

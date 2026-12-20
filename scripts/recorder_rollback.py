@@ -258,6 +258,9 @@ def _verify_archive(
                 all(type(x) is int and x >= 0 for x in (first, last, instance))
                 and path.relative_to(gaps).parts
                 == (_slug(name), str(instance), f"gap-{first}-{last}.json")
+                and type(gap["missing_count"]) is int
+                and isinstance(gap.get("reason"), str)
+                and gap["reason"].strip()
                 and gap["missing_count"] == last - first + 1,
                 "inconsistent gap",
             )
@@ -283,7 +286,9 @@ def _verify_archive(
             cp = sources[name]
             _require(
                 type(instance) is int
+                and instance >= 0
                 and type(next_seq) is int
+                and next_seq >= 0
                 and parts[:2] == (_slug(name), str(instance))
                 and (instance != cp.agent_instance_id or next_seq <= cp.next_sequence),
                 "recovery position inconsistent",
@@ -321,6 +326,8 @@ def _verify_archive(
         _require(
             all(type(n) is int and n >= 0 for n in (first, last, instance))
             and first <= last
+            and type(meta["next_sequence"]) is int
+            and type(meta["observation_count"]) is int
             and meta["next_sequence"] == last + 1
             and meta["observation_count"] == last - first + 1
             and parts[1] == str(instance)
