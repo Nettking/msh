@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from catalog.common.time_utils import utc_designator_as_offset
+
 from .errors import FederationValidationError
 from .storage_protocol import BatchIngestRequest
 
@@ -112,12 +114,9 @@ def _sha256(value: Any, field: str) -> str:
 def _utc_text(value: Any, field: str) -> str:
     value = _required_text(value, field)
     # RFC 3339 section 5.6 allows a lower-case "t" and "z" (N4). fromisoformat accepts
-    # the "t"; a final lower-case "z" is read exactly as an upper-case "Z" is.
-    candidate = value.replace("Z", "+00:00")
-    if candidate[-1:] == "z" and "z" not in candidate[:-1]:
-        candidate = candidate[:-1] + "+00:00"
+    # the "t"; the shared rule reads a final lower-case "z" exactly as an upper-case "Z".
     try:
-        parsed = datetime.fromisoformat(candidate)
+        parsed = datetime.fromisoformat(utc_designator_as_offset(value))
     except ValueError as exc:
         raise _validation(
             "invalid-telemetry-timestamp",

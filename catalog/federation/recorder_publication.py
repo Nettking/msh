@@ -1028,6 +1028,7 @@ class RecorderFederationPublisher:
 
 #: No tombstones at all, for a cycle that could not read the outbox.
 _NO_RETIREMENT = RetiredSummary(total=0, datasets=(), truncated=False)
+_NO_QUARANTINE = QuarantineSummary()
 
 #: Publication health, worst first. ``failing`` means the worker cycle itself
 #: could not complete; ``degraded`` means delivery works but some evidence has
@@ -1047,6 +1048,12 @@ class RecorderWorkerCycleResult:
     # degraded health cannot be forgotten by a restart or left stale by a
     # repair: it is never remembered in the first place, only observed.
     retirement: RetiredSummary = _NO_RETIREMENT
+    # Q1: the sources fenced by the latest completed reconcile. A cycle reconciles
+    # only when capture commits or the quarantine retry is due, so a report that
+    # read quarantine from its own reconcile alone said "publishing" in most cycles
+    # while a source stayed fenced. The worker re-reports the latest result in
+    # every cycle until a reconcile finds the source healthy.
+    quarantine: QuarantineSummary = _NO_QUARANTINE
 
 
 #: Failures one bounded publication cycle must survive rather than escape on.
@@ -1105,8 +1112,12 @@ class RecorderPublicationCycleReport:
 
     @property
     def quarantined_sources(self) -> int:
-        reconcile = None if self.result is None else self.result.reconcile
-        return 0 if reconcile is None else reconcile.quarantine.total
+        if self.result is None:
+            return 0
+        reconcile = self.result.reconcile
+        if reconcile is not None:
+            return reconcile.quarantine.total
+        return self.result.quarantine.total  # Q1: the latest reconcile's result
 
     @property
     def healthy(self) -> bool:
@@ -1179,6 +1190,8 @@ class RecorderFederationDeliveryWorker:
         # capture changes the checkpoint, so a repaired archive resumes publishing.
         self.quarantine_retry_seconds = 60.0
         self._quarantine_retry_at: float | None = None
+        # Q1: what the latest completed reconcile fenced, re-reported in every cycle.
+        self._quarantine: QuarantineSummary = _NO_QUARANTINE
         self._consecutive_failures = 0
         self._last_failure_code: str | None = None
         self._dropped_reports = 0
@@ -1335,6 +1348,7 @@ class RecorderFederationDeliveryWorker:
                     if reconcile.quarantine.total
                     else None
                 )
+                self._quarantine = reconcile.quarantine
 
         self._set_cycle_stage("delivery", observer=observer, observation_failed=on_loss, reconcile=reconcile)
         if progress_observer is None:
@@ -1366,6 +1380,7 @@ class RecorderFederationDeliveryWorker:
             reconcile=reconcile,
             delivery=delivery,
             retirement=retirement,
+            quarantine=self._quarantine,
         )
 
     def _report(self, report: RecorderPublicationCycleReport) -> None:

@@ -63,9 +63,12 @@ def _independent_of_host_free_space(monkeypatch: pytest.MonkeyPatch) -> None:
 
 # ---------------------------------------------------------------- N1
 
-#: Text the recorder's own capture can parse after one normalisation pass. A text that
-#: still starts with a byte-order mark after that pass is not well-formed XML; capture
-#: refuses it and so does the projection.
+#: Prefixes whose batches failed to read back and to project before N1 (the first two) or
+#: that work either way (the third). A byte-order mark left after one normalisation pass
+#: is harmless: the XML parser accepts one leading U+FEFF. Capture refuses only text the
+#: parser cannot read after that pass, such as a byte-order mark and whitespace before an
+#: XML declaration; that is refused on every poll, on every version (a known limitation,
+#: N1-r in the final cumulative review).
 PREFIXES = ["  \ufeff", "\ufeff \ufeff", "\ufeff\ufeff"]
 
 

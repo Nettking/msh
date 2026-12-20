@@ -26,6 +26,22 @@ from pathlib import Path
 DATE_IN_NAME = re.compile(r"(\d{4}-\d{2}-\d{2}|\d{8})")
 
 
+def utc_designator_as_offset(text: str) -> str:
+    """Return ``text`` with its RFC 3339 UTC designator written as ``+00:00``.
+
+    Every "Z" becomes "+00:00", as the Federation storage contract has always read it,
+    and a final lower-case "z" (RFC 3339 section 5.6) is read exactly as an upper-case
+    one; nothing else changes. The result is meant for ``datetime.fromisoformat``. The
+    storage contract and the canonical projection both use it, so they read an Agent
+    timestamp's designator alike (N4, PJ1).
+    """
+
+    candidate = text.replace("Z", "+00:00")
+    if candidate[-1:] == "z" and "z" not in candidate[:-1]:
+        candidate = candidate[:-1] + "+00:00"
+    return candidate
+
+
 def parse_iso_timestamp(timestamp: str | None, *, allow_z_suffix: bool = False) -> datetime | None:
     """
     Parse an ISO-like timestamp string into a ``datetime``.
