@@ -46,8 +46,8 @@ pandas==3.0.5
 pillow==13.0.0
 pip==26.2.1
 pluggy==1.6.0
-psycopg-binary==3.2.9
-psycopg==3.2.9
+psycopg-binary==3.3.10
+psycopg==3.3.10
 pyarrow==25.0.1
 pycparser==3.0
 pyparsing==3.3.2

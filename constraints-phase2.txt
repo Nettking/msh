@@ -3,5 +3,5 @@
 # security-sensitive deployments use these reviewed versions.
 cryptography==51.0.1
 websockets==17.4
-psycopg==3.2.9
-psycopg-binary==3.2.9
+psycopg==3.3.10
+psycopg-binary==3.3.10

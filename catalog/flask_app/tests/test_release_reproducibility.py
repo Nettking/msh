@@ -195,9 +195,15 @@ def test_security_refresh_reaches_phase2_and_native_update_guard() -> None:
 
     release = (ROOT / "constraints-release.txt").read_text(encoding="utf-8").splitlines()
     phase2 = (ROOT / "constraints-phase2.txt").read_text(encoding="utf-8").splitlines()
-    for pin in ("cryptography==51.0.1", "websockets==17.4"):
+    for pin in (
+        "cryptography==51.0.1",
+        "websockets==17.4",
+        "psycopg==3.3.10",
+        "psycopg-binary==3.3.10",
+    ):
         assert pin in phase2 and pin in release
     requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
     assert "websockets>=17.4,<18" in requirements
     assert "cryptography>=51.0.1" in requirements
+    assert "psycopg[binary]>=3.3.10,<4" in requirements
     assert {"requirements.txt", "constraints-phase2.txt", "constraints-release.txt"} <= set(DEPENDENCY_PATHS)
