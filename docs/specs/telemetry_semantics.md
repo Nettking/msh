@@ -185,8 +185,16 @@ source (R1). When every source (two or more) fails a local integrity check - an 
 publication state root, say - the fault is the environment, not one source's files: the
 cycle fails with `recorder-publication-systemic-error`, and rows already in the outbox are
 still delivered (N3). With a single source the rule cannot apply: the source is quarantined,
-logged as an error, and the cycle reports `degraded`. Alert on `degraded` as well as on
-`failing`.
+logged as an error, and the cycle reports `degraded`.
+
+A cycle reconciles only when capture commits or the quarantine retry is due. Every cycle
+reports the sources the latest completed reconcile quarantined, until a reconcile finds
+them healthy, so an idle recorder keeps reporting `degraded` while a source stays fenced
+(Q1). After a restart that holds from the first reconcile. Alert on `failing` and
+`degraded`, and on increases of the health snapshot's `quarantined_sources` and
+`retired_batches`: a withdrawn row keeps the state `degraded` until it is reinstated, so the
+state alone does not show a new quarantine. Each quarantining reconcile also logs one error
+line naming the source.
 
 ## Checkpoints (M2)
 
@@ -205,6 +213,14 @@ checkpoint is retried and then fails the service rather than triggering a replay
   old files. A replay under a newer code version re-derives with the newer rules.
 - Consolidated analytical repositories should not mix wide views derived by different code
   versions, and should carry detailed observations plus gap records as the primary layer.
+
+## Free-space floor
+
+Recorder writes, the outbox's included, are admitted only while the data volume keeps its
+free-space reserve: by default 10 GiB critical, 12 GiB pressure and 16 GiB warning (M6). A
+host can move these levels with `FCP_FREE_SPACE_CRITICAL_GIB`, `FCP_FREE_SPACE_PRESSURE_GIB`
+and `FCP_FREE_SPACE_WARNING_GIB` (GiB, decimals allowed; critical at least 1 GiB, and
+critical <= pressure <= warning; an invalid setting is logged and the defaults apply).
 
 ## Upgrade order and rollback
 
@@ -225,18 +241,44 @@ checkpoint is retried and then fails the service rather than triggering a replay
      observation content or error text. Keep the output local.
   2. A timestamp rejection shows `error=invalid-request` (production storage) or
      `error=invalid-telemetry-timestamp` (a local mirror) with
-     `field=content.observations[<n>].timestamp`. Only a row that storage rejected with a
-     code can be retired; a row waiting behind it, a pending acknowledgement or a retryable
-     failure is refused.
+     `field=content.observations[<n>].timestamp`. Only a row that storage rejected for its
+     payload can be retired: `invalid-request` or a storage-contract code for a field of
+     the content, or `idempotency-conflict` for its identity (R2). A row waiting behind it,
+     a pending acknowledgement, a failure storage reported as retryable and one raised on
+     the way to storage (routing, authority, capacity) are refused (N5-a).
   3. Show what would happen with
-     `retire --outbox <outbox.sqlite3> --outbox-id <id> --expect-error <code>`, then repeat
-     with `--yes`. The withdrawal is one transaction that re-checks that the row is still
-     pending with the same code, field and content.
+     `retire --outbox <outbox.sqlite3> --outbox-id <id> --expect-error <code>`; this reads
+     only. Then repeat with `--yes`. The withdrawal is one transaction that re-checks that
+     the row is still pending with the same code, field and content. Below the free-space
+     floor the write is refused with a message (N5-b). Keep the output of each withdrawal
+     as the record of the withdrawn range.
   4. The dataset's later rows are delivered in the next cycle. The withdrawn batch stays in
      the local archive and is not enqueued again. Publication health reports `degraded`
      until the row is returned to delivery with
      `reinstate --outbox <outbox.sqlite3> --outbox-id <id> --yes`.
-- Roll back in the reverse order: recorders first, then storage and mirror nodes.
+- Roll back in the reverse order: recorders first, then storage and mirror nodes, with one
+  check in between (RB1). Storage from before the remediation rejects a row whose
+  observations carry `timestamp: null` or a final lower-case `z`, which a remediated
+  recorder enqueues, on every attempt, and its dataset waits behind it; the old code has no
+  tool to withdraw it. After the recorders are rolled back and before any storage or mirror
+  node is, run on every recorder, from a checkout of the remediated code (the outbox schema
+  is unchanged):
+  `python scripts/recorder_outbox_rows.py rollback-check --outbox <outbox.sqlite3>`.
+  It reads only. Exit status 3 lists such rows: keep storage and mirror nodes on the new
+  version until they are delivered, and run the check again. Roll storage and mirror nodes
+  back only when every recorder reports none.
+- The mirror's views follow the rules of the version that last wrote them (RB2). A mirror
+  from before the remediation carries values across gaps (H3), drops the missing-timestamp
+  flag and uses the old signal columns (M3), so do not use mirror views written while it
+  runs. The telemetry product service (`FederatedTelemetryProductBridge`) rebuilds every
+  view from the mirror's verified index in the first synchronisation pass after it starts
+  that reaches the mirror (the storage authority must be reachable); after rolling forward,
+  confirm that this has happened, or rebuild with
+  `python -c "from pathlib import Path; from catalog.federation.telemetry_mirror import FederatedTelemetryMirror as M; print(M(Path('<mirror directory>')).rebuild_materializations())"`.
+- Data captured while a recorder runs the old code follows the old rules: receipt time
+  substituted for a missing Agent timestamp (L1), non-UTF-8 responses mis-decoded (M1),
+  oversized items stalling a source (H1). Treat a rollback window as its own period in
+  analyses.
 - Raw archives written by the remediated recorder hold the exact bytes the Agent sent,
   which need not be UTF-8, and lenient archives (`raw_decode_errors: "replace"`). Code
   from before the remediation decodes every archive as UTF-8 and cannot replay either kind
@@ -272,3 +314,12 @@ checkpoint is retried and then fails the service rather than triggering a replay
   on Agent instance and sequence.
 - Incorrect CNC machine clocks are a known property of the data; this specification does
   not correct them.
+- The canonical projection reads an Agent timestamp without an offset as UTC, while the
+  storage contract publishes it as missing with `timestamp_invalid` (E3). Both read the
+  `Z`/`z` designator with one shared rule (`catalog.common.time_utils`). A timestamp the
+  projection cannot read no longer rejects its batch: the observation is projected with the
+  batch time (`timestamp_source = "batch"`) and keeps the text in the attribute
+  `timestamp_invalid` (PJ1).
+- Capture refuses a response the XML parser cannot read after one normalisation pass, such
+  as a byte-order mark and whitespace before an XML declaration, on every poll; the source
+  stalls (pre-existing on every version, N1-r). One leading byte-order mark is accepted.
