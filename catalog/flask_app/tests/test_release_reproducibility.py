@@ -44,7 +44,13 @@ def test_release_constraint_file_is_exact() -> None:
         "Flask==3.1.3",
         "pandas==3.0.5",
         "numpy==2.5.2",
-        "cryptography==43.0.3",
+        "certifi==2026.11.20",
+        "cryptography==51.0.1",
+        "dnspython==2.9.2",
+        "pillow==13.0.0",
+        "urllib3==2.8.1",
+        "websockets==17.4",
+        "Werkzeug==3.1.9",
         "pytest==9.1.1",
         "pytest-randomly==4.1.0",
         "ruff==0.16.3",
@@ -183,3 +189,15 @@ def test_v1_release_finalization_does_not_require_a_follow_up_source_commit() ->
 
     docs_index = (ROOT / "docs/index.md").read_text(encoding="utf-8")
     assert "[FCP v1 release process](release_process.md)" in docs_index
+
+def test_security_refresh_reaches_phase2_and_native_update_guard() -> None:
+    from catalog.mtconnect_recorder.native_update import DEPENDENCY_PATHS
+
+    release = (ROOT / "constraints-release.txt").read_text(encoding="utf-8").splitlines()
+    phase2 = (ROOT / "constraints-phase2.txt").read_text(encoding="utf-8").splitlines()
+    for pin in ("cryptography==51.0.1", "websockets==17.4"):
+        assert pin in phase2 and pin in release
+    requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    assert "websockets>=17.4,<18" in requirements
+    assert "cryptography>=51.0.1" in requirements
+    assert {"requirements.txt", "constraints-phase2.txt", "constraints-release.txt"} <= set(DEPENDENCY_PATHS)

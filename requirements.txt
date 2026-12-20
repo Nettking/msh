@@ -12,8 +12,8 @@ numpy
 scikit-learn
 joblib
 requests
-cryptography>=43
-websockets>=14,<16
+cryptography>=51.0.1
+websockets>=17.4,<18
 duckdb
 pyarrow
 psycopg[binary]>=3.2,<4
