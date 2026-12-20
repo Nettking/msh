@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 from collections.abc import Iterator
+from hashlib import sha256
 from pathlib import Path
 
 from catalog.federation.outbox import (
@@ -24,6 +25,8 @@ from catalog.federation.recorder_delivery import RECORDER_STORAGE_SCHEMA
 from catalog.federation.recorder_publication import RecorderPublicationTarget
 from catalog.mtconnect_recorder.model import SourceCheckpoint, _slug
 from catalog.mtconnect_recorder.publication_frontier import (
+    PUBLICATION_FRONTIER_STATE_MAX_BYTES,
+    PUBLICATION_FRONTIER_STATE_SCHEMA,
     RecorderPublicationFrontier,
     _is_reparse_point,
 )
@@ -172,14 +175,36 @@ def _sources(
             )
     for path in _files(frontier.state_root, 2):
         _require(
-            path.name == ".initialized.json" and path.stat().st_size <= 65536,
-            "unexpected migration state",
+            path.stat().st_size <= PUBLICATION_FRONTIER_STATE_MAX_BYTES,
+            "oversized migration state",
         )
-        marker = json.loads(path.read_bytes())
+        contents = path.read_bytes()
+        marker = json.loads(contents)
         _require(
-            isinstance(marker, dict) and marker.get("state") == "initialized",
+            isinstance(marker, dict)
+            and marker.get("schema") == PUBLICATION_FRONTIER_STATE_SCHEMA,
+            "invalid migration marker",
+        )
+        source, instance = marker["source_name"], marker["agent_instance_id"]
+        _require(
+            source in names
+            and type(instance) is int
+            and path.parent == frontier.state_root / _slug(source) / str(instance)
+            and frontier.initialized(source_name=source, instance_id=instance),
             "blocked or malformed migration",
         )
+        if path.name != ".initialized.json":
+            # A successful explicit retry preserves the exact former refusal.
+            # It is historical evidence only alongside a current, valid marker.
+            _require(
+                path.name == f".blocked-{sha256(contents).hexdigest()}.json"
+                and marker.get("state") == "blocked"
+                and type(marker.get("issue_count")) is int
+                and marker["issue_count"] > 0
+                and isinstance(marker.get("issue_sample"), str)
+                and marker["issue_sample"].strip(),
+                "invalid migration retry receipt",
+            )
     return names
 
 

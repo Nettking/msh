@@ -305,3 +305,25 @@ def test_documented_gap_can_complete_coverage_but_never_replace_a_receipt(tmp_pa
     with closing(sqlite3.connect(worker.queue.outbox.database_path)) as db, db:
         db.execute("DELETE FROM outbox")
     assert tool.main(args) == 3
+
+
+def test_repaired_migration_receipt_preserved_and_verified(tmp_path):
+    from hashlib import sha256
+
+    worker, args, _ = _fixture(tmp_path)
+    _cycle(worker)
+    frontier = worker.reconciler.frontier
+    marker = frontier.mark_blocked(
+        source_name="fixture", instance_id=1, issue_count=1, issue_sample="synthetic"
+    )
+    assert tool.main(args) == 3
+    digest = sha256(marker.read_bytes()).hexdigest()
+    receipt = frontier.retry_blocked_migration(
+        source_name="fixture", instance_id=1, expected_state_sha256=digest
+    )
+    assert tool.main(args) == 3
+    worker.reconciler.reconcile()
+    assert tool.main(args) == 0
+    assert sha256(receipt.read_bytes()).hexdigest() == digest
+    receipt.write_bytes(b"{}")
+    assert tool.main(args) == 3
