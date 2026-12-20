@@ -272,7 +272,7 @@ def test_a_torn_uncommitted_archive_is_set_aside_and_the_range_fetched_again(
             assert worker.capture_source("synth", url).success
             assert worker.checkpoints["synth"].next_sequence == 7
     assert _sequences(tmp_path) == [1, 2, 3, 4, 5, 6]
-    assert orphan.with_name(f".{orphan.name}.unregistered").exists(), "the evidence is kept"
+    assert list(orphan.parent.glob(f".{orphan.name}.unregistered*")), "the evidence is kept"
     assert [r for r in caplog.records if "kept as" in r.getMessage()]
 
 
@@ -311,10 +311,10 @@ def test_an_unnamed_items_id_and_another_items_name_get_distinct_columns() -> No
         }
     )
     ambiguous = ambiguous_data_item_ids(probe)
-    assert ambiguous == {"x1", "Xact"}
+    assert ambiguous == {"Xact"}, "E4: only the unnamed item is qualified"
     named = signal_key({"name": "Xact", "data_item_id": "x1"}, ambiguous=ambiguous)
     unnamed = signal_key({"data_item_id": "Xact"}, ambiguous=ambiguous)
-    assert named != unnamed
+    assert (named, unnamed) == ("Xact", "Xact[Xact]")
 
     document = _streams(
         ['<Position dataItemId="x1" name="Xact" sequence="1" timestamp="2026-08-24T00:00:01Z">1</Position>',

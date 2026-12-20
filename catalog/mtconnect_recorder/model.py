@@ -8,7 +8,7 @@ import re
 import shutil
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -475,31 +475,51 @@ SIGNAL_ESCAPE_PREFIX = "__fcp_signal__"
 def ambiguous_data_item_ids(probe: Any) -> frozenset[str]:
     """Data items whose column name another data item of the same device also uses (M3).
 
-    The column name is the item's name, or its id when it has none (D6), so a named item
-    called ``Xact`` and an unnamed item with id ``Xact`` are told apart too.
+    Named items collide when they share a name. An unnamed item is keyed by its id, so
+    it collides when its id equals a name of the same device (D6). The named item then
+    keeps the bare name, which analyses select, and only the unnamed item is qualified
+    (E4).
     """
     if probe is None:
         return frozenset()
-    by_key: dict[tuple[str, str], list[str]] = {}
-    for data_item_id, item in getattr(probe, "data_items", {}).items():
-        key = str(item.get("name") or data_item_id)
-        device = str(item.get("device_uuid") or item.get("device_id") or item.get("device_name") or "")
-        by_key.setdefault((device, key), []).append(str(data_item_id))
-    return frozenset(item for items in by_key.values() if len(items) > 1 for item in items)
+    return _colliding_items(
+        (
+            str(item.get("device_uuid") or item.get("device_id") or item.get("device_name") or ""),
+            item.get("name"),
+            str(data_item_id),
+        )
+        for data_item_id, item in getattr(probe, "data_items", {}).items()
+    )
+
+
+def _colliding_items(items: Iterable[tuple[str, Any, str]]) -> frozenset[str]:
+    """Ids of ``(device, name, id)`` items whose wide-view column is not unique (M3, E4)."""
+
+    named: dict[tuple[str, str], set[str]] = {}
+    unnamed: set[tuple[str, str]] = set()
+    for device, name, data_item_id in items:
+        if name:
+            named.setdefault((device, str(name)), set()).add(data_item_id)
+        else:
+            unnamed.add((device, data_item_id))
+    colliding = {item for ids in named.values() if len(ids) > 1 for item in ids}
+    colliding |= {item for device, item in unnamed if (device, item) in named}
+    return frozenset(colliding)
 
 
 def signal_key(record: Mapping[str, Any], *, ambiguous: frozenset[str] = frozenset()) -> str:
     """Column name of an observation in the wide views (M3).
 
     The data item's name when it identifies one data item of the device, otherwise
-    ``name[data_item_id]``; names that would overwrite a wide-row field are escaped
-    with :data:`SIGNAL_ESCAPE_PREFIX`.
+    ``name[data_item_id]``; an unnamed item whose id equals a name of the device is
+    ``id[id]`` (E4). Names that would overwrite a wide-row field are escaped with
+    :data:`SIGNAL_ESCAPE_PREFIX`.
     """
     name = record.get("name")
     data_item_id = record.get("data_item_id")
     base = str(name or data_item_id or record.get("observation_type") or "unknown")
-    if name and data_item_id and str(data_item_id) in ambiguous:
-        base = f"{name}[{data_item_id}]"
+    if data_item_id and str(data_item_id) in ambiguous:
+        base = f"{name or data_item_id}[{data_item_id}]"
     if base in WIDE_RESERVED_KEYS or base.startswith(("federation_", SIGNAL_ESCAPE_PREFIX)):
         return f"{SIGNAL_ESCAPE_PREFIX}{base}"
     return base

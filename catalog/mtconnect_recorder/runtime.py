@@ -1357,17 +1357,47 @@ class RecorderRuntime:
             )
             self._decoding_warned_until[source_name] = now + 300.0
 
-    def _advance_past_recorded_loss(self, *, source_name: str, instance_id: int, next_sequence: int) -> None:
+    def _advance_past_recorded_loss(
+        self,
+        *,
+        source_name: str,
+        base_url: str,
+        machine_id: str,
+        instance_id: int,
+        next_sequence: int,
+        probe_sha256: str,
+    ) -> None:
         """Move the checkpoint past sequences already recorded as lost (D2).
 
         Without this, a loss at the end of the Agent's window was detected, fetched and
-        recorded again on every poll until newer data arrived.
+        recorded again on every poll until newer data arrived. The loss is a
+        discontinuity, so the carried signal state is cleared as at every gap (E1): the
+        next batch must not carry values from before the loss. A source without a
+        checkpoint for this Agent instance -- a first capture, or an Agent restart whose
+        first observation was lost -- gets one, so it stops refetching the loss (E6).
         """
         with self.lock:
             previous = self.checkpoints.get(source_name)
-            if previous is None or previous.agent_instance_id != instance_id or previous.next_sequence >= next_sequence:
-                return
-            self.checkpoints[source_name] = replace(previous, next_sequence=next_sequence, updated_at=_utc_now())
+            if previous is not None and previous.agent_instance_id == instance_id:
+                if previous.next_sequence >= next_sequence:
+                    return
+                checkpoint = replace(
+                    previous,
+                    next_sequence=next_sequence,
+                    latest_values={},
+                    updated_at=_utc_now(),
+                )
+            else:
+                checkpoint = SourceCheckpoint(
+                    source_name=source_name,
+                    base_url=base_url,
+                    machine_id=previous.machine_id if previous is not None else machine_id,
+                    agent_instance_id=instance_id,
+                    next_sequence=next_sequence,
+                    probe_sha256=probe_sha256,
+                    storage_aliases=list(previous.storage_aliases) if previous is not None else [],
+                )
+            self.checkpoints[source_name] = checkpoint
             self.save_state()
         RecorderRecoveryFrontier(self.store).mark_clear(
             source_name=source_name, instance_id=instance_id, next_sequence=next_sequence
@@ -1700,8 +1730,11 @@ class RecorderRuntime:
             if loss_recorded_through is not None:
                 self._advance_past_recorded_loss(
                     source_name=source_name,
+                    base_url=base_url,
+                    machine_id=last_machine_id,
                     instance_id=current_header.instance_id,
                     next_sequence=expected,
+                    probe_sha256=current_probe.sha256,
                 )
             timestamp = _utc_now()
             with self.lock:

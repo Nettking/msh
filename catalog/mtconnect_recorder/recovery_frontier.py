@@ -18,11 +18,16 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from .archive_identity import archive_digest, archive_payload
+from .archive_identity import (
+    RawArchiveDecodeError,
+    archive_digest,
+    archive_payload,
+    decoded_text_digest,
+)
 from .model import (
     MtconnectProtocolError,
     ParsedBatch,
@@ -35,6 +40,8 @@ from .storage import (
     DurableRecorderStore,
     _confined_storage_path,
     _observation_storage_day,
+    decode_archive_bytes,
+    verify_decoded_text,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -78,6 +85,18 @@ class OrphanRawArchive:
     last_sequence: int
     next_sequence: int
     observation_count: int
+
+
+def _set_aside_path(raw_path: Path) -> Path:
+    """A name no reader picks up and no later set-aside overwrites (D4, E5)."""
+
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    candidate = raw_path.with_name(f".{raw_path.name}.unregistered-{stamp}")
+    suffix = 1
+    while candidate.exists():
+        suffix += 1
+        candidate = raw_path.with_name(f".{raw_path.name}.unregistered-{stamp}-{suffix}")
+    return candidate
 
 
 def _integer(payload: dict[str, Any], field: str, *, minimum: int = 0) -> int:
@@ -159,6 +178,7 @@ class RecorderRecoveryFrontier:
                 # manifest; pointers written before these fields existed are re-fetched.
                 "raw_encoding": archive.encoding,
                 "raw_decode_errors": archive.decode_errors,
+                "decoded_sha256": decoded_text_digest(xml_text),  # E7
                 "received_at": batch.observations[0].get("received_at"),
                 "day": day,
                 "manifest_name": manifest_name,
@@ -211,11 +231,27 @@ class RecorderRecoveryFrontier:
             problem = None if archive_digest(archived) == raw_digest else "does not match its recovery pointer"
         except (OSError, EOFError, gzip.BadGzipFile):
             problem = "is unreadable"
+        if problem is None:
+            # E7: the bytes must also decode to the text the pointer recorded.
+            try:
+                verify_decoded_text(
+                    decode_archive_bytes(
+                        archived,
+                        encoding,
+                        origin="archive-recovery",
+                        location=raw_path,
+                        errors=str(payload.get("raw_decode_errors") or "strict"),
+                    ),
+                    payload.get("decoded_sha256"),
+                    location=raw_path,
+                )
+            except RawArchiveDecodeError:
+                problem = "does not decode as its recovery pointer records"
         if problem is not None:
             # D4: the archive never got its manifest, so the transaction did not commit.
             # Keep the bytes as evidence under a name no reader picks up, and fetch the
             # range again, as before M1, instead of failing every capture.
-            aside = raw_path.with_name(f".{raw_path.name}.unregistered")
+            aside = _set_aside_path(raw_path)
             raw_path.replace(aside)
             LOGGER.error(
                 "uncommitted raw archive %s %s; kept as %s and the range is fetched again",

@@ -15,6 +15,7 @@ from .archive_identity import (
     RawArchiveDigestMismatch,
     archive_digest,
     archive_payload,
+    decoded_text_digest,
 )
 from .model import (
     RAW_BATCH_ISSUE_MALFORMED,
@@ -179,6 +180,9 @@ class DurableRecorderStore:
             "raw_sha256": raw_digest,
             "raw_file": str(raw_path),
             "raw_encoding": raw_encoding,
+            # E7: replay must reproduce this text; a changed raw_encoding or
+            # raw_decode_errors no longer replays silently as different text.
+            "decoded_sha256": decoded_text_digest(xml_text),
         }
         if archive.decode_errors != "strict":
             raw_manifest["raw_decode_errors"] = archive.decode_errors  # D1
@@ -751,6 +755,7 @@ def _decode_archived_xml(xml_bytes: bytes, manifest_path: Path) -> ReceivedXml:
     encoding = "utf-8"
     origin = "archive-legacy-utf-8"
     errors = "strict"
+    expected_text: object = None
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest.get("raw_encoding"):
@@ -758,6 +763,23 @@ def _decode_archived_xml(xml_bytes: bytes, manifest_path: Path) -> ReceivedXml:
             origin = "archive-manifest"
         if manifest.get("raw_decode_errors") == "replace":
             errors = "replace"
+        expected_text = manifest.get("decoded_sha256")
     except (OSError, ValueError, AttributeError):
         pass
-    return decode_archive_bytes(xml_bytes, encoding, origin=origin, location=manifest_path, errors=errors)
+    text = decode_archive_bytes(xml_bytes, encoding, origin=origin, location=manifest_path, errors=errors)
+    verify_decoded_text(text, expected_text, location=manifest_path)
+    return text
+
+
+def verify_decoded_text(text: str, expected: object, *, location: Path) -> None:
+    """Fail when archived bytes no longer decode to the text captured from them (E7).
+
+    Manifests and recovery pointers written before ``decoded_sha256`` existed carry no
+    digest and are accepted as before.
+    """
+    if expected is None:
+        return
+    if decoded_text_digest(text) != expected:
+        raise RawArchiveDecodeError(
+            f"Raw MTConnect batch decodes to different text than at capture: {location}"
+        )

@@ -54,6 +54,15 @@ def archive_digest(raw_bytes: bytes) -> str:
     return hashlib.sha256(raw_bytes).hexdigest()
 
 
+def decoded_text_digest(text: str) -> str:
+    """SHA-256 of the text a batch was parsed from, as replay produces it (E7).
+
+    The archive digest proves the bytes; this one proves that the manifest's decoding
+    settings still turn those bytes into the same text.
+    """
+    return hashlib.sha256(str(text).lstrip("\ufeff").strip().encode("utf-8", "surrogatepass")).hexdigest()
+
+
 def archive_payload(xml_text: str) -> ArchivePayload:
     """Return the archive bytes, codec and identity of ``xml_text``."""
     archive = getattr(xml_text, "archive", None)
@@ -68,4 +77,5 @@ __all__ = [
     "RawArchiveDigestMismatch",
     "archive_digest",
     "archive_payload",
+    "decoded_text_digest",
 ]

@@ -300,7 +300,7 @@ def test_an_orphaned_archive_that_does_not_match_its_pointer_is_set_aside(tmp_pa
     lookup = frontier.lookup(source_name="synth", instance_id=7, expected=1)
     assert lookup.initialized and lookup.ref is None and lookup.orphan is None
     assert not stored.raw_path.exists()
-    assert stored.raw_path.with_name(f".{stored.raw_path.name}.unregistered").exists()
+    assert list(stored.raw_path.parent.glob(f".{stored.raw_path.name}.unregistered*"))
 
 
 #: Modules that hash something other than raw archive content, and what they hash.
