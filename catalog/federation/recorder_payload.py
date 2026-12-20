@@ -111,8 +111,13 @@ def _sha256(value: Any, field: str) -> str:
 
 def _utc_text(value: Any, field: str) -> str:
     value = _required_text(value, field)
+    # RFC 3339 section 5.6 allows a lower-case "t" and "z" (N4). fromisoformat accepts
+    # the "t"; a final lower-case "z" is read exactly as an upper-case "Z" is.
+    candidate = value.replace("Z", "+00:00")
+    if candidate[-1:] == "z" and "z" not in candidate[:-1]:
+        candidate = candidate[:-1] + "+00:00"
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(candidate)
     except ValueError as exc:
         raise _validation(
             "invalid-telemetry-timestamp",

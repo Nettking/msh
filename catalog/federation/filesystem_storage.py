@@ -10,10 +10,10 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Mapping
 from datetime import datetime
-from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from catalog.mtconnect_recorder.archive_identity import archive_payload
 from catalog.mtconnect_recorder.model import ParsedBatch, StoredBatch
 from catalog.mtconnect_recorder.storage import DurableRecorderStore
 
@@ -83,7 +83,7 @@ class FilesystemRecorderStorageProvider:
         prepared_id: int | None = None
         delivery_created = True
         if self.outbox is not None:
-            raw_digest = sha256(xml_text.encode("utf-8")).hexdigest()
+            raw_digest = archive_payload(xml_text).sha256  # N2: the archive identity (M1)
             prepared, delivery_created = self.prepare_delivery(
                 source_name=source_name,
                 instance_id=batch.header.instance_id,
@@ -119,8 +119,10 @@ class FilesystemRecorderStorageProvider:
             return StorageWriteOutcome(batch, False, False, ProviderError(
                 ProviderErrorCode.INVALID, "recorder payload requires a parsed batch", "payload"))
         try:
-            xml_text = str(payload["xml_text"])
-            actual_hash = sha256(xml_text.encode("utf-8")).hexdigest()
+            xml_text = payload["xml_text"]
+            if not isinstance(xml_text, str):  # a ReceivedXml keeps its received bytes
+                xml_text = str(xml_text)
+            actual_hash = archive_payload(xml_text).sha256  # N2: the archive identity (M1)
             declared_hash = batch.content_hash.removeprefix("sha256:")
             if actual_hash != declared_hash:
                 return StorageWriteOutcome(batch, False, False, ProviderError(

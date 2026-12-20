@@ -58,9 +58,17 @@ def decoded_text_digest(text: str) -> str:
     """SHA-256 of the text a batch was parsed from, as replay produces it (E7).
 
     The archive digest proves the bytes; this one proves that the manifest's decoding
-    settings still turn those bytes into the same text.
+    settings still turn those bytes into the same text. Leading byte-order marks and
+    surrounding whitespace are removed until nothing changes, so capture and replay,
+    which strip a different number of times, agree (N1).
     """
-    return hashlib.sha256(str(text).lstrip("\ufeff").strip().encode("utf-8", "surrogatepass")).hexdigest()
+    normalised = str(text)
+    while True:
+        stripped = normalised.lstrip("\ufeff").strip()
+        if stripped == normalised:
+            break
+        normalised = stripped
+    return hashlib.sha256(normalised.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def archive_payload(xml_text: str) -> ArchivePayload:
@@ -68,6 +76,12 @@ def archive_payload(xml_text: str) -> ArchivePayload:
     archive = getattr(xml_text, "archive", None)
     if isinstance(archive, ArchivePayload):
         return archive
+    if archive is not None and isinstance(getattr(archive, "raw_bytes", None), bytes):
+        # Received text whose class was loaded through the other package name
+        # ("mtconnect_recorder" or "catalog.mtconnect_recorder"; both layouts are
+        # supported, see catalog/federation/filesystem_storage.py). Its identity is
+        # still that of the received bytes, not of the text re-encoded (N2).
+        return ArchivePayload.from_bytes(archive.raw_bytes, str(archive.encoding), str(archive.decode_errors))
     return ArchivePayload.from_bytes(str(xml_text).encode("utf-8"), "utf-8")
 
 

@@ -252,6 +252,37 @@ _RECONCILE_FAILURES_DELIVERED_AROUND = (
 LOGGER = logging.getLogger(__name__)
 
 
+#: Longest published copy of an unreadable timestamp, the bound of other published text.
+MAX_INVALID_TIMESTAMP_TEXT = 512
+
+
+def _invalid_timestamp_text(timestamp: Any) -> str:
+    """The unreadable timestamp as bounded, printable text (N4).
+
+    Printable text of at most 512 bytes - the rule for every other published text
+    field - is published as sent. Anything else - control characters, lone surrogates,
+    longer text, numbers or lists - is published JSON-escaped (ASCII) and cut to 512
+    characters. The local files keep the exact value.
+    """
+    if isinstance(timestamp, str):
+        text = timestamp
+    else:
+        try:
+            text = json.dumps(timestamp, ensure_ascii=False, default=str)
+        except (ValueError, RecursionError):
+            text = f"<unreadable {type(timestamp).__name__}>"
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:  # lone surrogates: never published as sent
+        size = MAX_INVALID_TIMESTAMP_TEXT + 1
+    if size <= MAX_INVALID_TIMESTAMP_TEXT and not any(
+        ord(character) < 32 or ord(character) == 127 for character in text
+    ):
+        return text
+    escaped = json.dumps(text, ensure_ascii=True)[1:-1]
+    return escaped if len(escaped) <= MAX_INVALID_TIMESTAMP_TEXT else escaped[: MAX_INVALID_TIMESTAMP_TEXT - 3] + "..."
+
+
 def _publishable_timestamp(value: dict[str, Any]) -> dict[str, Any]:
     """Publish an Agent timestamp the storage contract cannot read as missing (E3).
 
@@ -266,7 +297,12 @@ def _publishable_timestamp(value: dict[str, Any]) -> dict[str, Any]:
         return {**value, "timestamp_missing": True}
     if is_storage_timestamp(timestamp):
         return value
-    return {**value, "timestamp": None, "timestamp_missing": True, "timestamp_invalid": timestamp}
+    return {
+        **value,
+        "timestamp": None,
+        "timestamp_missing": True,
+        "timestamp_invalid": _invalid_timestamp_text(timestamp),
+    }
 
 #: Bounded sample of quarantined sources carried in one reconcile result.
 MAX_REPORTED_QUARANTINED_SOURCES = 8
@@ -862,6 +898,7 @@ class RecorderArchiveReconciler:
         }
         quarantined: list[QuarantinedSource] = []
         unexpected_types: list[str] = []
+        integrity_faults = 0
         for source_name in sorted(checkpoints):
             try:
                 self._reconcile_source(
@@ -882,6 +919,7 @@ class RecorderArchiveReconciler:
                 if integrity:
                     # R1: one source's corrupt frontier record or archive used to stop
                     # publication for every source.
+                    integrity_faults += 1
                     exc = FederationValidationError(
                         LOCAL_INTEGRITY_ERROR, type(exc).__name__, "local archive integrity"
                     )
@@ -925,6 +963,15 @@ class RecorderArchiveReconciler:
                     )
                 )
 
+        if len(checkpoints) > 1 and integrity_faults == len(checkpoints):
+            # N3: the same local fault in every source - an unreadable publication
+            # state root, say - is the environment, not one source's files.
+            LOGGER.error("every recorder source failed a local integrity check; treating it as a systemic fault")
+            raise FederationValidationError(
+                SYSTEMIC_PUBLICATION_ERROR,
+                "MtconnectProtocolError",
+                "every source failed a local integrity check",
+            )
         if (
             len(checkpoints) > 1
             and len(unexpected_types) == len(checkpoints)
