@@ -55,24 +55,28 @@ def _observation_storage_day(batch: ParsedBatch) -> str:
 
     # A missing Agent timestamp (L1) falls back to the batch's receive time, which is
     # the same for every call on one batch, never to the current clock.
+    # L2: a malformed first timestamp falls back the same way, so one bad timestamp
+    # can no longer fail the batch and stall the source; the observation keeps it.
     first = batch.observations[0]
-    timestamp = first.get("timestamp") or first.get("received_at") or _utc_now()
-    if not isinstance(timestamp, str):
-        raise MtconnectProtocolError(
-            "MTConnect observation timestamp must be ISO-8601 text."
-        )
-    text = timestamp.strip()
-    day = text[:10]
+    for candidate in (first.get("timestamp"), first.get("received_at"), _utc_now()):
+        day = _calendar_day(candidate)
+        if day is not None:
+            return day
+    raise MtconnectProtocolError(  # pragma: no cover - _utc_now() always has a date
+        "MTConnect batch has no valid ISO-8601 calendar date."
+    )
+
+
+def _calendar_day(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    day = value.strip()[:10]
+    if not _STORAGE_DAY_PATTERN.fullmatch(day):
+        return None
     try:
-        if not _STORAGE_DAY_PATTERN.fullmatch(day):
-            raise ValueError("timestamp date is not YYYY-MM-DD")
-        parsed_day = date.fromisoformat(day)
-    except ValueError as exc:
-        raise MtconnectProtocolError(
-            "MTConnect observation timestamp must begin with a valid "
-            "ISO-8601 calendar date."
-        ) from exc
-    return parsed_day.isoformat()
+        return date.fromisoformat(day).isoformat()
+    except ValueError:
+        return None
 
 
 def _confined_storage_path(root: Path, *components: str) -> Path:
@@ -176,6 +180,8 @@ class DurableRecorderStore:
             "raw_file": str(raw_path),
             "raw_encoding": raw_encoding,
         }
+        if archive.decode_errors != "strict":
+            raw_manifest["raw_decode_errors"] = archive.decode_errors  # D1
         _write_json_atomic(manifest_path, raw_manifest)
         received_at = raw_manifest["received_at"]
         return RawBatchRef(
@@ -698,15 +704,41 @@ class DurableRecorderStore:
         return path
 
 
-def decode_archive_bytes(xml_bytes: bytes, encoding: str, *, origin: str, location: Path) -> ReceivedXml:
-    """Decode archived bytes with the encoding recorded at capture, keeping the bytes (M1)."""
+def decode_archive_bytes(
+    xml_bytes: bytes,
+    encoding: str,
+    *,
+    origin: str,
+    location: Path,
+    errors: str = "strict",
+) -> ReceivedXml:
+    """Decode archived bytes as they were decoded at capture, keeping the bytes (M1, D1).
+
+    Archives decoded strictly at capture must decode strictly again, so a wrong or
+    tampered encoding is an error. Archives captured with invalid bytes replaced by
+    U+FFFD (``errors="replace"`` in the manifest) are replayed the same way.
+    """
     try:
-        text = xml_bytes.decode(encoding).lstrip("\ufeff").strip()
-    except (LookupError, UnicodeDecodeError) as exc:
+        text = xml_bytes.decode(encoding, errors="strict")
+        used = "strict"
+    except UnicodeDecodeError as exc:
+        if errors != "replace":
+            raise RawArchiveDecodeError(
+                f"Raw MTConnect batch cannot be decoded as {encoding!r}: {location}"
+            ) from exc
+        text = xml_bytes.decode(encoding, errors="replace")
+        used = "replace"
+    except LookupError as exc:
         raise RawArchiveDecodeError(
             f"Raw MTConnect batch cannot be decoded as {encoding!r}: {location}"
         ) from exc
-    return ReceivedXml(text, raw_bytes=xml_bytes, encoding=encoding, encoding_source=origin)
+    return ReceivedXml(
+        text.lstrip("\ufeff").strip(),
+        raw_bytes=xml_bytes,
+        encoding=encoding,
+        encoding_source=origin,
+        decode_errors=used,
+    )
 
 
 def _decode_archived_xml(xml_bytes: bytes, manifest_path: Path) -> ReceivedXml:
@@ -718,11 +750,14 @@ def _decode_archived_xml(xml_bytes: bytes, manifest_path: Path) -> ReceivedXml:
     """
     encoding = "utf-8"
     origin = "archive-legacy-utf-8"
+    errors = "strict"
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest.get("raw_encoding"):
             encoding = str(manifest["raw_encoding"])
             origin = "archive-manifest"
+        if manifest.get("raw_decode_errors") == "replace":
+            errors = "replace"
     except (OSError, ValueError, AttributeError):
         pass
-    return decode_archive_bytes(xml_bytes, encoding, origin=origin, location=manifest_path)
+    return decode_archive_bytes(xml_bytes, encoding, origin=origin, location=manifest_path, errors=errors)

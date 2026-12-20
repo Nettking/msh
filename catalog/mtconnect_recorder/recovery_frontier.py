@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import logging
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -36,6 +37,7 @@ from .storage import (
     _observation_storage_day,
 )
 
+LOGGER = logging.getLogger(__name__)
 RECOVERY_FRONTIER_SCHEMA = "fcp.mtconnect.raw_recovery_frontier.v1"
 RECOVERY_FRONTIER_FILENAME = ".recovery-frontier.json"
 _DAY_PATTERN = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
@@ -70,6 +72,7 @@ class OrphanRawArchive:
     raw_sha256: str
     raw_encoding: str
     received_at: str
+    raw_decode_errors: str
     requested_from: int
     first_sequence: int
     last_sequence: int
@@ -155,6 +158,7 @@ class RecorderRecoveryFrontier:
                 # Needed to register the archive if a crash leaves it without its
                 # manifest; pointers written before these fields existed are re-fetched.
                 "raw_encoding": archive.encoding,
+                "raw_decode_errors": archive.decode_errors,
                 "received_at": batch.observations[0].get("received_at"),
                 "day": day,
                 "manifest_name": manifest_name,
@@ -204,20 +208,29 @@ class RecorderRecoveryFrontier:
             return None
         try:
             archived = gzip.decompress(raw_path.read_bytes())
-        except (OSError, EOFError, gzip.BadGzipFile) as exc:
-            raise MtconnectProtocolError(
-                f"Recorder recovery raw archive is unreadable: {raw_path}"
-            ) from exc
-        if archive_digest(archived) != raw_digest:
-            raise MtconnectProtocolError(
-                f"Recorder recovery raw archive does not match its durable frontier: {raw_path}"
+            problem = None if archive_digest(archived) == raw_digest else "does not match its recovery pointer"
+        except (OSError, EOFError, gzip.BadGzipFile):
+            problem = "is unreadable"
+        if problem is not None:
+            # D4: the archive never got its manifest, so the transaction did not commit.
+            # Keep the bytes as evidence under a name no reader picks up, and fetch the
+            # range again, as before M1, instead of failing every capture.
+            aside = raw_path.with_name(f".{raw_path.name}.unregistered")
+            raw_path.replace(aside)
+            LOGGER.error(
+                "uncommitted raw archive %s %s; kept as %s and the range is fetched again",
+                raw_path.name,
+                problem,
+                aside.name,
             )
+            return None
         requested_from, first, last, next_sequence, observation_count = bounds
         return OrphanRawArchive(
             raw_path=raw_path,
             raw_sha256=raw_digest,
             raw_encoding=encoding,
             received_at=received_at,
+            raw_decode_errors=str(payload.get("raw_decode_errors") or "strict"),
             requested_from=requested_from,
             first_sequence=first,
             last_sequence=last,

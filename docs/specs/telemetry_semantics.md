@@ -68,6 +68,8 @@ archive without its manifest, recovery verifies the bytes against the recovery p
 registers them instead of fetching the range again, so the range is neither archived twice
 nor lost after an Agent buffer rollover. Pointers written before this change lack the
 encoding and receipt time needed for that and keep the previous behaviour (fetch again).
+An orphaned archive that is unreadable or does not match its pointer never committed: it
+is kept as `.<name>.unregistered`, an error is logged, and the range is fetched again.
 
 ## Values (M4)
 
@@ -90,6 +92,8 @@ item's name when it identifies one data item of the device, otherwise
 
 Compatibility: on single-path machines `Fovr`, `Srpm` and `Sload` keep their columns.
 Where two data items of one device share a name, the columns are `name[data_item_id]`.
+An item without a name uses its id as its column name, and names and such ids share one key
+space: a named item whose name equals another item's id also becomes `name[data_item_id]`.
 
 ## Discontinuities and state (H3, M5)
 
@@ -108,8 +112,18 @@ Where two data items of one device share a name, the columns are `name[data_item
 
 The finite byte, element, depth, attribute and text limits are unchanged. When a response
 exceeds a size limit the recorder halves the requested count; a sequence that exceeds the
-limits on its own is recorded as a gap with reason `recorder_ingress_limit`. An Agent that
-returns more sequences than requested is a protocol error and nothing is skipped.
+limits on its own is recorded as a gap with reason `recorder_ingress_limit`, and the
+checkpoint moves past it, so it is recorded once and not fetched again on every poll. An
+Agent that ignores `count` cannot be asked for a smaller window: each sequence of a window
+that exceeds the limits is then recorded as lost with that reason, not only the oversized
+one. While `/current` exceeds a limit, headers come from one-sequence samples and
+`/current` is retried every 300 s; a warning is logged once per episode.
+
+A response is never refused for its text encoding: unknown labels are skipped in RFC 7303
+order, and invalid bytes are decoded as U+FFFD. The exact bytes are archived either way,
+the manifest records `raw_decode_errors: "replace"` so replay decodes the same way, and a
+`text_decoding_degraded` event is recorded. A batch whose first timestamp is malformed is
+filed under its receive day instead of failing; the timestamp itself is stored as sent.
 
 ## Publication faults (H4)
 
@@ -118,7 +132,9 @@ A fault in one source's archive quarantines that source: the cycle report says
 publishing, and the source is reconciled again after `quarantine_retry_seconds` (60 s)
 even without new capture. A systemic fault - the outbox, its backing resource, or a
 contract-level code - ends the cycle: the report says `failing` with the code, the log
-records it once per change of code, and the next cycle retries from durable state.
+records it once per change of code, and the next cycle retries from durable state. The
+same unexpected error in every source (two or more) points at code or environment rather
+than at one archive, so it also fails the cycle, with `recorder-publication-systemic-error`.
 
 ## Checkpoints (M2)
 

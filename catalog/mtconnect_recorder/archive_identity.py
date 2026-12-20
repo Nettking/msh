@@ -32,11 +32,13 @@ class ArchivePayload:
     raw_bytes: bytes
     encoding: str
     sha256: str
+    #: "replace" when invalid bytes were decoded as U+FFFD (D1); replay does the same.
+    decode_errors: str = "strict"
 
     @classmethod
-    def from_bytes(cls, raw_bytes: bytes, encoding: str) -> ArchivePayload:
+    def from_bytes(cls, raw_bytes: bytes, encoding: str, decode_errors: str = "strict") -> ArchivePayload:
         raw = bytes(raw_bytes)
-        return cls(raw, encoding, archive_digest(raw))
+        return cls(raw, encoding, archive_digest(raw), decode_errors)
 
 
 class RawArchiveDigestMismatch(MtconnectProtocolError):

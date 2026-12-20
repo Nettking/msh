@@ -397,6 +397,8 @@ def _managed_configuration(payload: Mapping[str, Any]) -> tuple[dict[str, str], 
 
 LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 log = logging.getLogger("recorder")
+#: How long /current is skipped after it exceeded an ingress limit (D2).
+CURRENT_OVERSIZED_RETRY_SECONDS = 300
 log.setLevel(logging.INFO)
 log.handlers.clear()
 formatter = logging.Formatter(
@@ -583,6 +585,9 @@ class RecorderRuntime:
         self.observations_written = 0
         self.raw_batches_written = 0
         self.gaps_detected = 0
+        # D1/D2: rate limits for repeated operator warnings, per source (monotonic time).
+        self._decoding_warned_until: dict[str, float] = {}
+        self._current_oversized_until: dict[str, float] = {}
         self.capture_schedule_count = 0
         self.last_capture_scheduled_at: str | None = None
         self.recording_started_at: str | None = None
@@ -1283,7 +1288,11 @@ class RecorderRuntime:
         """
         archived = gzip.decompress(orphan.raw_path.read_bytes())
         xml_text = decode_archive_bytes(
-            archived, orphan.raw_encoding, origin="archive-recovery", location=orphan.raw_path
+            archived,
+            orphan.raw_encoding,
+            origin="archive-recovery",
+            location=orphan.raw_path,
+            errors=orphan.raw_decode_errors,
         )
         batch = parse_streams(
             xml_text,
@@ -1325,6 +1334,45 @@ class RecorderRuntime:
         )
         return ref
 
+    def _report_text_decoding(self, source_name: str, xml_text: str) -> None:
+        """Record and (at most every 5 minutes) log a response decoded with substitutions (D1)."""
+        notes = tuple(getattr(xml_text, "notes", ()))
+        if not notes:
+            return
+        self.store.record_event(
+            source_name=source_name,
+            event_type="text_decoding_degraded",
+            payload={
+                "encoding": getattr(xml_text, "encoding", None),
+                "encoding_source": getattr(xml_text, "encoding_source", None),
+                "notes": list(notes),
+            },
+        )
+        now = time.monotonic()
+        if self._decoding_warned_until.get(source_name, 0.0) <= now:
+            log.warning(
+                "[%s] MTConnect response text decoded with substitutions (%s); the exact bytes are archived",
+                source_name,
+                "; ".join(notes),
+            )
+            self._decoding_warned_until[source_name] = now + 300.0
+
+    def _advance_past_recorded_loss(self, *, source_name: str, instance_id: int, next_sequence: int) -> None:
+        """Move the checkpoint past sequences already recorded as lost (D2).
+
+        Without this, a loss at the end of the Agent's window was detected, fetched and
+        recorded again on every poll until newer data arrived.
+        """
+        with self.lock:
+            previous = self.checkpoints.get(source_name)
+            if previous is None or previous.agent_instance_id != instance_id or previous.next_sequence >= next_sequence:
+                return
+            self.checkpoints[source_name] = replace(previous, next_sequence=next_sequence, updated_at=_utc_now())
+            self.save_state()
+        RecorderRecoveryFrontier(self.store).mark_clear(
+            source_name=source_name, instance_id=instance_id, next_sequence=next_sequence
+        )
+
     def _current_header(self, client, *, source_name: str, checkpoint) -> StreamHeader:
         """Return the Agent's stream header, even when /current exceeds the limits (H1).
 
@@ -1332,14 +1380,26 @@ class RecorderRuntime:
         table, say -- used to fail every poll before any sample was requested. The
         fallback reads just the Header of a one-sequence sample.
         """
-        try:
-            return parse_stream_header(client.fetch_current())
-        except RecorderIngressLimitError as exc:
-            log.warning(
-                "[%s] /current exceeds a recorder ingress limit (%s); reading the header of a one-sequence sample",
-                source_name,
-                exc,
-            )
+        now = time.monotonic()
+        if self._current_oversized_until.get(source_name, 0.0) <= now:
+            try:
+                header = parse_stream_header(client.fetch_current())
+            except RecorderIngressLimitError as exc:
+                # D2: warn once per episode and skip /current for a while, instead of
+                # one failing request and one warning on every poll.
+                if source_name not in self._current_oversized_until:
+                    log.warning(
+                        "[%s] /current exceeds a recorder ingress limit (%s); reading headers from "
+                        "one-sequence samples, retrying /current every %d s",
+                        source_name,
+                        exc,
+                        CURRENT_OVERSIZED_RETRY_SECONDS,
+                    )
+                self._current_oversized_until[source_name] = now + CURRENT_OVERSIZED_RETRY_SECONDS
+            else:
+                if self._current_oversized_until.pop(source_name, None) is not None:
+                    log.info("[%s] /current is within the recorder ingress limits again", source_name)
+                return header
         start = checkpoint.next_sequence if checkpoint is not None else 1
         return parse_stream_header_prefix(client.fetch_sample(from_sequence=max(1, start), count=1))
 
@@ -1518,6 +1578,7 @@ class RecorderRuntime:
             )
 
             count_hint = BATCH_SIZE
+            loss_recorded_through: int | None = None
             while batches < MAX_BATCHES_PER_CYCLE and not self.stop_event.is_set():
                 if expected > current_header.last_sequence:
                     break
@@ -1547,8 +1608,10 @@ class RecorderRuntime:
                     expected += 1
                     compatibility_values = {}
                     count_hint = 1
+                    loss_recorded_through = expected
                     continue
                 sample_xml, batch, used_count = fetched
+                self._report_text_decoding(source_name, sample_xml)
                 # Grow back towards BATCH_SIZE after a burst instead of re-probing it.
                 count_hint = min(BATCH_SIZE, used_count * 2)
 
@@ -1634,6 +1697,12 @@ class RecorderRuntime:
                 if expected > current_header.last_sequence:
                     break
 
+            if loss_recorded_through is not None:
+                self._advance_past_recorded_loss(
+                    source_name=source_name,
+                    instance_id=current_header.instance_id,
+                    next_sequence=expected,
+                )
             timestamp = _utc_now()
             with self.lock:
                 source = self.source_status.setdefault(source_name, {})

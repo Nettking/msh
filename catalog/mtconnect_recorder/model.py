@@ -473,17 +473,19 @@ SIGNAL_ESCAPE_PREFIX = "__fcp_signal__"
 
 
 def ambiguous_data_item_ids(probe: Any) -> frozenset[str]:
-    """Data items whose name another data item of the same device also uses (M3)."""
+    """Data items whose column name another data item of the same device also uses (M3).
+
+    The column name is the item's name, or its id when it has none (D6), so a named item
+    called ``Xact`` and an unnamed item with id ``Xact`` are told apart too.
+    """
     if probe is None:
         return frozenset()
-    by_name: dict[tuple[str, str], list[str]] = {}
+    by_key: dict[tuple[str, str], list[str]] = {}
     for data_item_id, item in getattr(probe, "data_items", {}).items():
-        name = item.get("name")
-        if not name:
-            continue
+        key = str(item.get("name") or data_item_id)
         device = str(item.get("device_uuid") or item.get("device_id") or item.get("device_name") or "")
-        by_name.setdefault((device, str(name)), []).append(str(data_item_id))
-    return frozenset(item for items in by_name.values() if len(items) > 1 for item in items)
+        by_key.setdefault((device, key), []).append(str(data_item_id))
+    return frozenset(item for items in by_key.values() if len(items) > 1 for item in items)
 
 
 def signal_key(record: Mapping[str, Any], *, ambiguous: frozenset[str] = frozenset()) -> str:

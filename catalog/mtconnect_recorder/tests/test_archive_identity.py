@@ -31,6 +31,27 @@ from catalog.mtconnect_recorder.recovery_frontier import RecorderRecoveryFrontie
 from catalog.mtconnect_recorder.storage import DurableRecorderStore
 from catalog.mtconnect_recorder.xml_text import decode_xml_payload
 
+
+@pytest.fixture(autouse=True)
+def _independent_of_host_free_space(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests exercise capture and publication logic, not the host's free disk (M8).
+
+    The free-space thresholds are configured the supported way (M6, environment), and the
+    process-wide admission, which reads them once at import, is given the same values.
+    """
+    from catalog.federation import process_resource_admission
+    from catalog.federation.host_resources import PressureThresholds
+
+    monkeypatch.setenv("FCP_FREE_SPACE_CRITICAL_GIB", "1")
+    monkeypatch.setenv("FCP_FREE_SPACE_PRESSURE_GIB", "2")
+    monkeypatch.setenv("FCP_FREE_SPACE_WARNING_GIB", "3")
+    monkeypatch.setattr(
+        process_resource_admission.PROCESS_RESOURCE_ADMISSION,
+        "thresholds",
+        PressureThresholds.from_environment(),
+    )
+
+
 RECORDER = Path(__file__).resolve().parents[1]
 
 
@@ -96,17 +117,19 @@ def test_every_component_derives_one_identity_from_the_received_bytes(tmp_path: 
 
 
 @pytest.mark.parametrize(
-    ("payload", "content_type", "error"),
+    ("payload", "content_type"),
     [
-        (b'<?xml version="1.0" encoding="UTF-8"?><a>\xc3\x28</a>', "text/xml", UnicodeDecodeError),
-        (b"<a/>", "text/xml; charset=x-unknown-charset", LookupError),
-        (b'<?xml version="1.0" encoding="x-unknown"?><a/>', "text/xml", LookupError),
-        (codecs.BOM_UTF16_LE + "<a/>".encode("utf-16-le") + b"\x00", "text/xml", UnicodeDecodeError),
+        (b'<?xml version="1.0" encoding="UTF-8"?><a>\xc3\x28</a>', "text/xml"),
+        (b"<a/>", "text/xml; charset=x-unknown-charset"),
+        (b'<?xml version="1.0" encoding="x-unknown"?><a/>', "text/xml"),
+        (codecs.BOM_UTF16_LE + "<a/>".encode("utf-16-le") + b"\x00", "text/xml"),
     ],
 )
-def test_malformed_encodings_are_refused(payload: bytes, content_type: str, error: type[Exception]) -> None:
-    with pytest.raises(error):
-        decode_xml_payload(payload, content_type)
+def test_malformed_encodings_are_decoded_with_substitution_and_noted(payload: bytes, content_type: str) -> None:
+    """D1: a response is never refused for its text encoding; what happened is recorded."""
+    text = decode_xml_payload(payload, content_type)
+    assert text.notes, "every substitution or skipped label is noted"
+    assert archive_payload(text).raw_bytes == payload, "the exact bytes are archived"
 
 
 @contextlib.contextmanager
@@ -168,7 +191,7 @@ def _sample(last: int):
     return respond
 
 
-def test_malformed_response_is_refused_without_archiving_or_advancing(
+def test_a_response_that_is_not_mtconnect_is_refused_without_archiving_or_advancing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     with _agent({"probe": PROBE, "sample": _sample(3)}) as url:
@@ -262,7 +285,9 @@ def test_legacy_pointer_without_manifest_is_fetched_again_as_before(tmp_path: Pa
     assert lookup.initialized and lookup.ref is None and lookup.orphan is None
 
 
-def test_an_orphaned_archive_that_does_not_match_its_pointer_is_refused(tmp_path: Path) -> None:
+def test_an_orphaned_archive_that_does_not_match_its_pointer_is_set_aside(tmp_path: Path) -> None:
+    """D4: an uncommitted archive that is torn or altered is kept aside and re-fetched,
+    as before M1, instead of failing every capture."""
     payload, content_type = BODIES["utf16-bom"]
     text = decode_xml_payload(payload, content_type)
     batch = parse_streams(text, source_name="synth", probe=None, received_at="2026-08-24T00:01:00Z")
@@ -272,8 +297,10 @@ def test_an_orphaned_archive_that_does_not_match_its_pointer_is_refused(tmp_path
     stored = store.store_batch(source_name="synth", requested_from=1, xml_text=text, batch=batch)
     stored.raw_path.with_suffix(".manifest.json").unlink()
     stored.raw_path.write_bytes(gzip.compress(payload + b"tampered", mtime=0))
-    with pytest.raises(recorder_runtime.MtconnectProtocolError, match="does not match"):
-        frontier.lookup(source_name="synth", instance_id=7, expected=1)
+    lookup = frontier.lookup(source_name="synth", instance_id=7, expected=1)
+    assert lookup.initialized and lookup.ref is None and lookup.orphan is None
+    assert not stored.raw_path.exists()
+    assert stored.raw_path.with_name(f".{stored.raw_path.name}.unregistered").exists()
 
 
 #: Modules that hash something other than raw archive content, and what they hash.

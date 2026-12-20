@@ -97,13 +97,14 @@ def test_decoding_policy_order() -> None:
     assert detect_xml_encoding(b"<a/>", "text/xml") == ("utf-8", "default")
 
 
-def test_invalid_bytes_and_unknown_encodings_are_rejected() -> None:
+def test_invalid_bytes_and_unknown_encodings_are_substituted_and_noted() -> None:
+    """D1: never refuse a response for its text encoding; record what was substituted."""
     from catalog.mtconnect_recorder.xml_text import decode_xml_payload
 
-    with pytest.raises(UnicodeDecodeError):
-        decode_xml_payload(b"<a>\xff\xfe</a>", "application/xml")
-    with pytest.raises(LookupError):
-        decode_xml_payload(b'<?xml version="1.0" encoding="x-unknown-9"?><a/>', None)
+    invalid = decode_xml_payload(b"<a>\xff\xfe</a>", "application/xml")
+    assert (invalid.decode_errors, str(invalid)) == ("replace", "<a>\ufffd\ufffd</a>")
+    unknown = decode_xml_payload(b'<?xml version="1.0" encoding="x-unknown-9"?><a/>', None)
+    assert unknown.encoding == "utf-8" and "unknown xml-declaration label" in unknown.notes[0]
 
 
 def test_received_text_survives_copy_and_pickle() -> None:

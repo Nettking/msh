@@ -358,10 +358,9 @@ def parse_streams(
     # than one data item of a device uses within this document are disambiguated too.
     names: dict[tuple[str, str], set[str]] = {}
     for record in observations:
-        if record.get("name") and record.get("data_item_id"):
-            names.setdefault((str(record.get("machine_id")), str(record["name"])), set()).add(
-                str(record["data_item_id"])
-            )
+        if record.get("data_item_id"):
+            key = str(record.get("name") or record["data_item_id"])  # D6: ids of unnamed items too
+            names.setdefault((str(record.get("machine_id")), key), set()).add(str(record["data_item_id"]))
     seen_here = frozenset(item for items in names.values() if len(items) > 1 for item in items)
     if seen_here - ambiguous:
         widened = ambiguous | seen_here

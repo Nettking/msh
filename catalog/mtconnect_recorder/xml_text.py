@@ -11,6 +11,11 @@ The HTTP/1.1 legacy default of ISO-8859-1 for ``text/*`` media types without a
 charset is deliberately not applied: RFC 7303 removed it for XML, and cppagent 2.5
 and older send ``text/xml`` without a charset while encoding UTF-8.
 
+A response is never refused for its text encoding: a label Python does not know is
+skipped in favour of the next source in that order, and bytes that are invalid in the
+chosen codec are decoded as U+FFFD. ``decode_errors`` and ``notes`` record either case,
+and the exact received bytes are archived regardless (D1).
+
 :class:`ReceivedXml` is the decoded text and keeps the exact received bytes, so the
 raw archive can store what the Agent sent rather than a re-encoding of it.
 """
@@ -41,29 +46,56 @@ class ReceivedXml(str):
     raw_bytes: bytes
     encoding: str
     encoding_source: str
+    decode_errors: str
+    notes: tuple[str, ...]
 
-    def __new__(cls, text: str, *, raw_bytes: bytes, encoding: str, encoding_source: str) -> Self:
+    def __new__(
+        cls,
+        text: str,
+        *,
+        raw_bytes: bytes,
+        encoding: str,
+        encoding_source: str,
+        decode_errors: str = "strict",
+        notes: tuple[str, ...] = (),
+    ) -> Self:
         value = super().__new__(cls, text)
         value.raw_bytes = bytes(raw_bytes)
         value.encoding = encoding
         value.encoding_source = encoding_source
+        value.decode_errors = decode_errors
+        value.notes = tuple(notes)
         return value
 
     @cached_property
     def archive(self) -> ArchivePayload:
         """Archive bytes and batch identity, computed once from the received bytes (M1)."""
-        return ArchivePayload.from_bytes(self.raw_bytes, self.encoding)
+        return ArchivePayload.from_bytes(self.raw_bytes, self.encoding, self.decode_errors)
 
     def __reduce__(self) -> tuple:
         # copy.copy() and pickle keep the received bytes instead of failing.
         return (
             _restore_received_xml,
-            (str(self), self.raw_bytes, self.encoding, self.encoding_source),
+            (str(self), self.raw_bytes, self.encoding, self.encoding_source, self.decode_errors, self.notes),
         )
 
 
-def _restore_received_xml(text: str, raw_bytes: bytes, encoding: str, encoding_source: str) -> ReceivedXml:
-    return ReceivedXml(text, raw_bytes=raw_bytes, encoding=encoding, encoding_source=encoding_source)
+def _restore_received_xml(
+    text: str,
+    raw_bytes: bytes,
+    encoding: str,
+    encoding_source: str,
+    decode_errors: str = "strict",
+    notes: tuple[str, ...] = (),
+) -> ReceivedXml:
+    return ReceivedXml(
+        text,
+        raw_bytes=raw_bytes,
+        encoding=encoding,
+        encoding_source=encoding_source,
+        decode_errors=decode_errors,
+        notes=notes,
+    )
 
 
 def charset_from_content_type(content_type: str | None) -> str | None:
@@ -73,22 +105,50 @@ def charset_from_content_type(content_type: str | None) -> str | None:
     return match.group(1).strip().lower() if match else None
 
 
-def detect_xml_encoding(payload: bytes, content_type: str | None = None) -> tuple[str, str]:
-    """Return ``(codec name, source)`` for ``payload`` without decoding it."""
-    for bom, name in _BOMS:
-        if payload.startswith(bom):
-            return name, "byte-order-mark"
+def _labels(payload: bytes, content_type: str | None) -> list[tuple[str, str]]:
+    """Encoding labels in RFC 7303 order: byte-order mark, charset, declaration, UTF-8."""
+    labels = [(name, "byte-order-mark") for bom, name in _BOMS if payload.startswith(bom)][:1]
     charset = charset_from_content_type(content_type)
     if charset:
-        return codecs.lookup(charset).name, "http-charset"
+        labels.append((charset, "http-charset"))
     declared = _DECLARATION.match(payload[:512])
     if declared:
-        return codecs.lookup(declared.group(1).decode("ascii")).name, "xml-declaration"
-    return "utf-8", "default"
+        labels.append((declared.group(1).decode("ascii"), "xml-declaration"))
+    labels.append(("utf-8", "default"))
+    return labels
+
+
+def _choose(payload: bytes, content_type: str | None) -> tuple[str, str, list[str]]:
+    notes: list[str] = []
+    for label, source in _labels(payload, content_type):
+        try:
+            return codecs.lookup(label).name, source, notes
+        except LookupError:
+            notes.append(f"unknown {source} label {label!r} skipped")
+    raise AssertionError("utf-8 is always known")  # pragma: no cover
+
+
+def detect_xml_encoding(payload: bytes, content_type: str | None = None) -> tuple[str, str]:
+    """Return ``(codec name, source)`` for ``payload`` without decoding it."""
+    encoding, source, _notes = _choose(payload, content_type)
+    return encoding, source
 
 
 def decode_xml_payload(payload: bytes, content_type: str | None = None) -> ReceivedXml:
-    """Decode ``payload`` strictly; raise ``LookupError`` or ``UnicodeDecodeError`` on failure."""
-    encoding, source = detect_xml_encoding(payload, content_type)
-    text = payload.decode(encoding, errors="strict").lstrip("\ufeff").strip()
-    return ReceivedXml(text, raw_bytes=payload, encoding=encoding, encoding_source=source)
+    """Decode ``payload`` without ever refusing it for its text encoding (M1, D1)."""
+    encoding, source, notes = _choose(payload, content_type)
+    try:
+        text = payload.decode(encoding, errors="strict")
+        decode_errors = "strict"
+    except UnicodeDecodeError:
+        text = payload.decode(encoding, errors="replace")
+        decode_errors = "replace"
+        notes.append(f"invalid {encoding} byte sequences decoded as U+FFFD")
+    return ReceivedXml(
+        text.lstrip("\ufeff").strip(),
+        raw_bytes=payload,
+        encoding=encoding,
+        encoding_source=source,
+        decode_errors=decode_errors,
+        notes=tuple(notes),
+    )

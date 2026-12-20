@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import pytest
 
-from catalog.mtconnect_recorder import storage as storage_module
-from catalog.mtconnect_recorder.model import MtconnectProtocolError
 from catalog.mtconnect_recorder.parsing import parse_streams
 
 from .conftest import Observation, streams_document
@@ -41,34 +39,30 @@ def _batch_with_timestamp(timestamp: str):
     "timestamp",
     ("../../../x", "..\\..\\..\\x", "2026-02-30T12:00:00Z"),
 )
-def test_store_batch_rejects_unsafe_timestamp_before_any_write(
+def test_store_batch_never_derives_a_path_from_an_unsafe_timestamp(
     recorder_archive,
     timestamp: str,
-    monkeypatch: pytest.MonkeyPatch,
 ):
+    """An unsafe or impossible first timestamp never becomes a path component.
+
+    Since L2 the batch is not failed for it either: it is filed under its receive day,
+    and the observation keeps the timestamp exactly as the Agent sent it.
+    """
     xml_text, batch = _batch_with_timestamp(timestamp)
-    writes = []
-
-    def record_write(path, payload):
-        writes.append((path, payload))
-
-    monkeypatch.setattr(storage_module, "_write_bytes_atomic", record_write)
-    monkeypatch.setattr(storage_module, "_write_json_atomic", record_write)
-    monkeypatch.setattr(storage_module, "_write_text_atomic", record_write)
-
-    with pytest.raises(MtconnectProtocolError, match="timestamp"):
-        recorder_archive.store.store_batch(
-            source_name=SOURCE,
-            requested_from=1,
-            xml_text=xml_text,
-            batch=batch,
-        )
-
-    assert writes == []
-    assert not any(
-        candidate.is_file()
-        for candidate in recorder_archive.data_dir.rglob("*")
+    stored = recorder_archive.store.store_batch(
+        source_name=SOURCE,
+        requested_from=1,
+        xml_text=xml_text,
+        batch=batch,
     )
+    root = recorder_archive.data_dir.resolve()
+    written = [candidate for candidate in recorder_archive.data_dir.rglob("*") if candidate.is_file()]
+    assert written
+    for candidate in written:
+        assert candidate.resolve().is_relative_to(root)
+        assert "x" != candidate.parent.name and ".." not in candidate.parts
+    assert stored.raw_path.parent.name == "2026-08-24", "filed under the receive day"
+    assert batch.observations[0]["timestamp"] == timestamp
 
 
 @pytest.mark.parametrize(
