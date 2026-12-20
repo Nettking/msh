@@ -24,6 +24,11 @@ gap records. The wide views are conveniences.
   sent none, `timestamp` is `null` and `timestamp_missing` is `true`; the receive time is
   never substituted. Federation accepts a `null` timestamp only together with
   `timestamp_missing: true`.
+- An Agent timestamp that the storage contract cannot read (not RFC 3339, or without an
+  offset) stays in the local files as sent. Publication sends it as missing
+  (`timestamp: null`, `timestamp_missing: true`) and keeps the text in
+  `timestamp_invalid`. Storage used to reject such a batch on every retry while the
+  source's later batches waited behind it (E3).
 - `received_at` is the time the recorder received the batch. Replays keep the original
   value from the raw manifest (M2).
 - Consumers parse every value independently as ISO 8601, never with a format inferred
@@ -68,8 +73,16 @@ archive without its manifest, recovery verifies the bytes against the recovery p
 registers them instead of fetching the range again, so the range is neither archived twice
 nor lost after an Agent buffer rollover. Pointers written before this change lack the
 encoding and receipt time needed for that and keep the previous behaviour (fetch again).
-An orphaned archive that is unreadable or does not match its pointer never committed: it
-is kept as `.<name>.unregistered`, an error is logged, and the range is fetched again.
+An orphaned archive that is unreadable, does not match its pointer, or no longer decodes to
+the text its pointer records never committed: it is kept as
+`.<name>.unregistered-<UTC time>`, an error is logged, and the range is fetched again. A
+later set-aside archive never replaces an earlier one (E5).
+
+Manifests and recovery pointers also record `decoded_sha256`, the SHA-256 of the text the
+batch was parsed from. Replay fails when the recorded `raw_encoding` and
+`raw_decode_errors` no longer turn the archived bytes into that text, so a changed setting
+is detected instead of replayed silently as different text (E7). Manifests and pointers
+written before this field existed are replayed as before.
 
 ## Values (M4)
 
@@ -92,8 +105,9 @@ item's name when it identifies one data item of the device, otherwise
 
 Compatibility: on single-path machines `Fovr`, `Srpm` and `Sload` keep their columns.
 Where two data items of one device share a name, the columns are `name[data_item_id]`.
-An item without a name uses its id as its column name, and names and such ids share one key
-space: a named item whose name equals another item's id also becomes `name[data_item_id]`.
+An item without a name uses its id as its column name. When that id equals the name of
+another data item of the device, the named item keeps the bare name, which analyses
+select, and the unnamed item becomes `id[id]` (E4).
 
 ## Discontinuities and state (H3, M5)
 
@@ -103,6 +117,9 @@ space: a named item whose name equals another item's id also becomes `name[data_
 - Both wide views start from empty signal state after a discontinuity. A value reappears
   only when the Agent reports that data item again. Values are never carried across a
   gap and never populated retroactively.
+- A sequence recorded as lost at the end of the Agent's window is a discontinuity too: the
+  checkpoint moves past it with empty signal state, so the next batch carries nothing from
+  before the loss (E1).
 - Consequence for analyses: after a gap, slowly changing signals can be absent for a long
   time. That absence is informative, not random, and must be modelled or the affected
   window excluded; `scripts/assess_recorder_data_integrity.py` reports how long each
@@ -113,7 +130,9 @@ space: a named item whose name equals another item's id also becomes `name[data_
 The finite byte, element, depth, attribute and text limits are unchanged. When a response
 exceeds a size limit the recorder halves the requested count; a sequence that exceeds the
 limits on its own is recorded as a gap with reason `recorder_ingress_limit`, and the
-checkpoint moves past it, so it is recorded once and not fetched again on every poll. An
+checkpoint moves past it, so it is recorded once and not fetched again on every poll. A
+source without a checkpoint for the Agent instance - a first capture, or an Agent restart
+whose first observation is too large - gets one at that point (E6). An
 Agent that ignores `count` cannot be asked for a smaller window: each sequence of a window
 that exceeds the limits is then recorded as lost with that reason, not only the oversized
 one. While `/current` exceeds a limit, headers come from one-sequence samples and
@@ -135,6 +154,18 @@ contract-level code - ends the cycle: the report says `failing` with the code, t
 records it once per change of code, and the next cycle retries from durable state. The
 same unexpected error in every source (two or more) points at code or environment rather
 than at one archive, so it also fails the cycle, with `recorder-publication-systemic-error`.
+RecursionError is not counted by that rule, because input nesting depth causes it and every
+source can genuinely contain such input (E2). With a single source the rule cannot apply,
+and an unexpected error is that source's quarantine.
+
+A failed reconcile, of either kind, no longer stops delivery: rows already durable in the
+outbox are delivered in the same cycle, and the cycle still reports `failing` with the
+reconcile code (E2). Outbox faults are the exception, because delivery uses the outbox.
+
+A local integrity error in one source's files - an unreadable or inconsistent publication
+frontier record, raw archive or manifest - quarantines that source with
+`recorder-local-integrity-error`, logged as an error. It used to end the cycle for every
+source (R1).
 
 ## Checkpoints (M2)
 
@@ -153,3 +184,39 @@ checkpoint is retried and then fails the service rather than triggering a replay
   old files. A replay under a newer code version re-derives with the newer rules.
 - Consolidated analytical repositories should not mix wide views derived by different code
   versions, and should carry detailed observations plus gap records as the primary layer.
+
+## Upgrade order and rollback
+
+- Upgrade storage and mirror nodes before recorders. A mirror from before the remediation
+  rejects `timestamp: null`, which a remediated recorder publishes for missing and
+  unreadable Agent timestamps; that recorder's publication would wait until the mirror is
+  upgraded (D7).
+- The upgrade does not rewrite rows already in a recorder's outbox: a re-derived chunk
+  keeps the outbox version. Rows that storage rejected before the upgrade, for example for
+  an unreadable timestamp, still need an operator.
+- Roll back in the reverse order: recorders first, then storage and mirror nodes.
+- Raw archives written by the remediated recorder hold the exact bytes the Agent sent,
+  which need not be UTF-8, and lenient archives (`raw_decode_errors: "replace"`). Code
+  from before the remediation decodes every archive as UTF-8 and cannot replay either kind
+  (D7, E7). After a rollback, keep the checkpoint state, because a lost checkpoint starts a
+  replay; if a replay is needed, run it with the remediated code. Ordinary capture after a
+  rollback does not replay and is not affected.
+
+## Known limitations
+
+- An Agent that ignores `count` loses every sequence of an oversized window, not only the
+  oversized one (D3); conforming Agents are not affected.
+- If the checkpoint is lost as well as a raw archive's manifest, the archived range is
+  recorded as lost although its bytes are kept (D5).
+- A raw manifest without `received_at` (none of the current versions writes one) replays
+  with the replay time as receipt time and is filed under the replay day (E8).
+- A chunk whose re-derived content differs from what storage already holds is refused by
+  storage; its dataset waits behind it until an operator resolves it (R2).
+- The canonical projection gives rows without an Agent timestamp the batch receive time
+  (`timestamp_source = "batch"`, R3).
+- After an Agent restart, archives of the previous instance that were not yet published
+  are not published (pre-existing).
+- `source_record_id` contains the observation's position in the response (L3); deduplicate
+  on Agent instance and sequence.
+- Incorrect CNC machine clocks are a known property of the data; this specification does
+  not correct them.
