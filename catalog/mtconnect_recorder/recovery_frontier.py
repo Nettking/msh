@@ -13,6 +13,7 @@ migrate to bounded lookup without deleting historical evidence.
 """
 from __future__ import annotations
 
+import gzip
 import json
 import re
 from dataclasses import dataclass
@@ -20,6 +21,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from .archive_identity import archive_digest, archive_payload
 from .model import (
     MtconnectProtocolError,
     ParsedBatch,
@@ -32,7 +34,6 @@ from .storage import (
     DurableRecorderStore,
     _confined_storage_path,
     _observation_storage_day,
-    raw_archive_digest,
 )
 
 RECOVERY_FRONTIER_SCHEMA = "fcp.mtconnect.raw_recovery_frontier.v1"
@@ -52,6 +53,28 @@ class RecoveryLookup:
 
     initialized: bool
     ref: RawBatchRef | None = None
+    orphan: OrphanRawArchive | None = None
+
+
+@dataclass(frozen=True)
+class OrphanRawArchive:
+    """A raw archive a crash left without its manifest (written raw-first).
+
+    Its bytes are the evidence the Agent sent, verified against the identity in the
+    recovery pointer; the recorder registers them instead of fetching the range again,
+    which could otherwise archive the range twice or, after an Agent buffer rollover,
+    lose it.
+    """
+
+    raw_path: Path
+    raw_sha256: str
+    raw_encoding: str
+    received_at: str
+    requested_from: int
+    first_sequence: int
+    last_sequence: int
+    next_sequence: int
+    observation_count: int
 
 
 def _integer(payload: dict[str, Any], field: str, *, minimum: int = 0) -> int:
@@ -105,7 +128,8 @@ class RecorderRecoveryFrontier:
         last = batch.last_observation_sequence
         if first is None or last is None:
             raise ValueError("Recovery batch does not contain sequence numbers.")
-        digest = raw_archive_digest(xml_text)  # M1: the digest that names the archive
+        archive = archive_payload(xml_text)
+        digest = archive.sha256  # M1: the identity that names the archive
         day = _observation_storage_day(batch)
         manifest_name = (
             f"seq-{first}-{last}-next-{batch.header.next_sequence}-"
@@ -128,6 +152,10 @@ class RecorderRecoveryFrontier:
                 "next_sequence": int(batch.header.next_sequence),
                 "observation_count": len(batch.observations),
                 "raw_sha256": digest,
+                # Needed to register the archive if a crash leaves it without its
+                # manifest; pointers written before these fields existed are re-fetched.
+                "raw_encoding": archive.encoding,
+                "received_at": batch.observations[0].get("received_at"),
                 "day": day,
                 "manifest_name": manifest_name,
                 "updated_at": _utc_now(),
@@ -157,6 +185,45 @@ class RecorderRecoveryFrontier:
             },
         )
         return path
+
+    def _orphan_raw_archive(
+        self,
+        payload: dict[str, Any],
+        *,
+        manifest_path: Path,
+        raw_digest: str,
+        bounds: tuple[int, int, int, int, int],
+    ) -> OrphanRawArchive | None:
+        raw_path = next(
+            (path for path in self.store._local_raw_candidates(manifest_path) if path.is_file()),
+            None,
+        )
+        encoding = payload.get("raw_encoding")
+        received_at = payload.get("received_at")
+        if raw_path is None or not isinstance(encoding, str) or not isinstance(received_at, str):
+            return None
+        try:
+            archived = gzip.decompress(raw_path.read_bytes())
+        except (OSError, EOFError, gzip.BadGzipFile) as exc:
+            raise MtconnectProtocolError(
+                f"Recorder recovery raw archive is unreadable: {raw_path}"
+            ) from exc
+        if archive_digest(archived) != raw_digest:
+            raise MtconnectProtocolError(
+                f"Recorder recovery raw archive does not match its durable frontier: {raw_path}"
+            )
+        requested_from, first, last, next_sequence, observation_count = bounds
+        return OrphanRawArchive(
+            raw_path=raw_path,
+            raw_sha256=raw_digest,
+            raw_encoding=encoding,
+            received_at=received_at,
+            requested_from=requested_from,
+            first_sequence=first,
+            last_sequence=last,
+            next_sequence=next_sequence,
+            observation_count=observation_count,
+        )
 
     def lookup(
         self,
@@ -263,10 +330,15 @@ class RecorderRecoveryFrontier:
         )
         manifest_path = _confined_storage_path(instance_root, day, manifest_name)
         if not manifest_path.exists():
-            # The process can die after publishing the pointer but before the
-            # raw/manifest pair. Refetching the same checkpoint sequence is the
-            # correct bounded recovery; no archive search is required.
-            return RecoveryLookup(initialized=True)
+            orphan = self._orphan_raw_archive(
+                payload,
+                manifest_path=manifest_path,
+                raw_digest=raw_digest,
+                bounds=(requested_from, first, last, next_sequence, observation_count),
+            )
+            # Without an archive the process died before the raw write: fetching the
+            # same checkpoint sequence again is the bounded recovery.
+            return RecoveryLookup(initialized=True, orphan=orphan)
 
         manifest, issue = self.store._read_manifest_payload(manifest_path)
         if manifest is None:
@@ -340,6 +412,7 @@ class RecorderRecoveryFrontier:
 __all__ = [
     "RECOVERY_FRONTIER_FILENAME",
     "RECOVERY_FRONTIER_SCHEMA",
+    "OrphanRawArchive",
     "RecorderRecoveryFrontier",
     "RecoveryLookup",
 ]

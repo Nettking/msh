@@ -462,6 +462,7 @@ WIDE_RESERVED_KEYS = frozenset(
         "agent_instance_id",
         "sequence",
         "timestamp",
+        "timestamp_missing",
         "received_at",
         "changed_data_item_id",
         "changed_name",

@@ -10,6 +10,12 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from .archive_identity import (
+    RawArchiveDecodeError,
+    RawArchiveDigestMismatch,
+    archive_digest,
+    archive_payload,
+)
 from .model import (
     RAW_BATCH_ISSUE_MALFORMED,
     RAW_BATCH_ISSUE_RAW_MISSING,
@@ -37,34 +43,11 @@ from .schema_compat import (
     SUPPORTED_RAW_BATCH_MANIFEST_SCHEMAS,
     classify_raw_batch_manifest_schema,
 )
+from .xml_text import ReceivedXml
 
 _STORAGE_DAY_PATTERN = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 _EVENT_TYPE_PATTERN = re.compile(r"\A[a-z0-9_]{1,64}\Z")
 _RECORDER_EVENT_SCHEMA = "fcp.mtconnect.recorder_event.v2"
-
-
-def raw_archive_bytes(xml_text: str) -> bytes:
-    """Bytes the raw archive stores for ``xml_text`` (M1).
-
-    The received bytes when the text came from an Agent response; plain strings from
-    callers that never saw the response keep the previous UTF-8 re-encoding. Every
-    digest that names an archive (store, recovery frontier, admission planning) must
-    be computed from these bytes.
-    """
-    received = getattr(xml_text, "raw_bytes", None)
-    return received if received is not None else xml_text.encode("utf-8")
-
-
-def raw_archive_encoding(xml_text: str) -> str:
-    """Codec recorded in the raw manifest for :func:`raw_archive_bytes` (M1)."""
-    if getattr(xml_text, "raw_bytes", None) is None:
-        return "utf-8"
-    return str(getattr(xml_text, "encoding", "utf-8"))
-
-
-def raw_archive_digest(xml_text: str) -> str:
-    """SHA-256 that names the raw archive of ``xml_text`` (M1)."""
-    return sha256(raw_archive_bytes(xml_text)).hexdigest()
 
 
 def _observation_storage_day(batch: ParsedBatch) -> str:
@@ -159,9 +142,10 @@ class DurableRecorderStore:
         if first is None or last is None:
             raise ValueError("Observation batch does not contain sequence numbers.")
 
-        raw_bytes = raw_archive_bytes(xml_text)
-        raw_encoding = raw_archive_encoding(xml_text)
-        raw_digest = sha256(raw_bytes).hexdigest()
+        archive = archive_payload(xml_text)  # M1: the one identity of this batch
+        raw_bytes = archive.raw_bytes
+        raw_encoding = archive.encoding
+        raw_digest = archive.sha256
         day = _observation_storage_day(batch)
         source_slug = _slug(source_name)
         instance = str(batch.header.instance_id)
@@ -325,6 +309,8 @@ class DurableRecorderStore:
                     "sequence": record.get("sequence"),
                     "timestamp": record.get("timestamp"),
                     "received_at": record.get("received_at"),
+                    # L1: the Agent sent no timestamp; received_at is not a substitute.
+                    **({"timestamp_missing": True} if record.get("timestamp") is None else {}),
                     "changed_data_item_id": record.get("data_item_id"),
                     "changed_name": record.get("name"),
                     "changed_category": record.get("category"),
@@ -553,9 +539,8 @@ class DurableRecorderStore:
     def read_raw_batch(self, ref: RawBatchRef) -> str:
         compressed = ref.raw_path.read_bytes()
         xml_bytes = gzip.decompress(compressed)
-        digest = sha256(xml_bytes).hexdigest()
-        if digest != ref.raw_sha256:
-            raise MtconnectProtocolError(
+        if archive_digest(xml_bytes) != ref.raw_sha256:
+            raise RawArchiveDigestMismatch(
                 f"Raw MTConnect batch checksum mismatch: {ref.raw_path}"
             )
         return _decode_archived_xml(xml_bytes, ref.manifest_path)
@@ -713,20 +698,31 @@ class DurableRecorderStore:
         return path
 
 
-def _decode_archived_xml(xml_bytes: bytes, manifest_path: Path) -> str:
-    """Decode an archived batch with the encoding recorded at capture (M1).
+def decode_archive_bytes(xml_bytes: bytes, encoding: str, *, origin: str, location: Path) -> ReceivedXml:
+    """Decode archived bytes with the encoding recorded at capture, keeping the bytes (M1)."""
+    try:
+        text = xml_bytes.decode(encoding).lstrip("\ufeff").strip()
+    except (LookupError, UnicodeDecodeError) as exc:
+        raise RawArchiveDecodeError(
+            f"Raw MTConnect batch cannot be decoded as {encoding!r}: {location}"
+        ) from exc
+    return ReceivedXml(text, raw_bytes=xml_bytes, encoding=encoding, encoding_source=origin)
 
-    Manifests written before ``raw_encoding`` existed describe UTF-8 re-encodings.
+
+def _decode_archived_xml(xml_bytes: bytes, manifest_path: Path) -> ReceivedXml:
+    """Decode an archived batch with the encoding its manifest records (M1).
+
+    The result keeps the archived bytes, so its archive identity is the manifest's
+    ``raw_sha256`` whatever its encoding. Manifests written before ``raw_encoding``
+    existed describe UTF-8 re-encodings.
     """
     encoding = "utf-8"
+    origin = "archive-legacy-utf-8"
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        encoding = str(manifest.get("raw_encoding") or "utf-8")
+        if manifest.get("raw_encoding"):
+            encoding = str(manifest["raw_encoding"])
+            origin = "archive-manifest"
     except (OSError, ValueError, AttributeError):
         pass
-    try:
-        return xml_bytes.decode(encoding).lstrip("\ufeff").strip()
-    except (LookupError, UnicodeDecodeError) as exc:
-        raise MtconnectProtocolError(
-            f"Raw MTConnect batch cannot be decoded as {encoding!r}: {manifest_path}"
-        ) from exc
+    return decode_archive_bytes(xml_bytes, encoding, origin=origin, location=manifest_path)

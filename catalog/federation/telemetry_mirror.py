@@ -60,6 +60,7 @@ _SNAPSHOT_RESERVED_KEYS = frozenset(
         "agent_instance_id",
         "sequence",
         "timestamp",
+        "timestamp_missing",
         "received_at",
         "changed_data_item_id",
         "changed_name",
@@ -837,6 +838,8 @@ class FederatedTelemetryMirror:
             "sequence": observation["sequence"],
             "timestamp": observation["timestamp"],
             "received_at": observation["received_at"],
+            # L1: the Agent sent no timestamp; received_at is not a substitute.
+            **({"timestamp_missing": True} if observation["timestamp"] is None else {}),
             "changed_data_item_id": observation.get("data_item_id"),
             "changed_name": observation.get("name"),
             "changed_category": observation.get("category"),

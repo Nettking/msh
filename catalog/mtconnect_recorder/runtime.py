@@ -1,6 +1,7 @@
 """HTTP client and runtime loop for the sequence-based MTConnect recorder."""
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import logging
@@ -64,7 +65,7 @@ from .parsing import (
 )
 from .recovery_frontier import RecorderRecoveryFrontier
 from .schema_compat import CHECKPOINT_SCHEMA, LEGACY_CHECKPOINT_SCHEMAS
-from .storage import DurableRecorderStore
+from .storage import DurableRecorderStore, decode_archive_bytes
 from .xml_text import decode_xml_payload
 
 RESPONSE_BYTE_LIMITS = {
@@ -1152,7 +1153,15 @@ class RecorderRuntime:
                     expected=expected,
                 )
                 if lookup.initialized:
-                    archive_refs = [lookup.ref] if lookup.ref is not None else []
+                    ref = lookup.ref
+                    if ref is None and lookup.orphan is not None:
+                        ref = self._register_orphan_archive(
+                            lookup.orphan,
+                            source_name=source_name,
+                            archive_source_name=archive_source_name,
+                            probe=probe,
+                        )
+                    archive_refs = [ref] if ref is not None else []
                 else:
                     # Upgrade compatibility: pay the lifetime scan once, then
                     # persist a fixed clear frontier for all later healthy polls.
@@ -1263,6 +1272,58 @@ class RecorderRuntime:
                 batch.first_observation_sequence,
                 batch.last_observation_sequence,
             )
+
+    def _register_orphan_archive(self, orphan, *, source_name: str, archive_source_name: str, probe):
+        """Write the manifest a crash prevented, from the archived bytes themselves (M1).
+
+        The recovery pointer verified the bytes against its identity. They are parsed
+        again with the original receipt time, checked against the pointer's bounds and
+        registered under the same name, so the range is neither archived twice nor
+        lost when the Agent no longer holds it.
+        """
+        archived = gzip.decompress(orphan.raw_path.read_bytes())
+        xml_text = decode_archive_bytes(
+            archived, orphan.raw_encoding, origin="archive-recovery", location=orphan.raw_path
+        )
+        batch = parse_streams(
+            xml_text,
+            source_name=source_name,
+            probe=probe,
+            received_at=orphan.received_at,
+            max_observations=MAX_OBSERVATIONS_PER_BATCH,
+            max_sequence_span=MAX_SEQUENCE_SPAN,
+        )
+        if (
+            batch.first_observation_sequence,
+            batch.last_observation_sequence,
+            batch.header.next_sequence,
+            len(batch.observations),
+        ) != (
+            orphan.first_sequence,
+            orphan.last_sequence,
+            orphan.next_sequence,
+            orphan.observation_count,
+        ):
+            raise MtconnectProtocolError(
+                f"Archived batch does not match its recovery pointer: {orphan.raw_path}"
+            )
+        ref = self.store.store_raw_batch(
+            source_name=archive_source_name,
+            requested_from=orphan.requested_from,
+            xml_text=xml_text,
+            batch=batch,
+        )
+        if ref.raw_sha256 != orphan.raw_sha256:
+            raise MtconnectProtocolError(
+                f"Archived batch identity changed while it was registered: {orphan.raw_path}"
+            )
+        log.warning(
+            "[%s] registered archived sequences %s-%s whose manifest a crash prevented",
+            source_name,
+            orphan.first_sequence,
+            orphan.last_sequence,
+        )
+        return ref
 
     def _current_header(self, client, *, source_name: str, checkpoint) -> StreamHeader:
         """Return the Agent's stream header, even when /current exceeds the limits (H1).

@@ -19,7 +19,10 @@ from __future__ import annotations
 
 import codecs
 import re
+from functools import cached_property
 from typing import Self
+
+from .archive_identity import ArchivePayload
 
 _BOMS = (
     (codecs.BOM_UTF32_LE, "utf-32"),
@@ -45,6 +48,11 @@ class ReceivedXml(str):
         value.encoding = encoding
         value.encoding_source = encoding_source
         return value
+
+    @cached_property
+    def archive(self) -> ArchivePayload:
+        """Archive bytes and batch identity, computed once from the received bytes (M1)."""
+        return ArchivePayload.from_bytes(self.raw_bytes, self.encoding)
 
     def __reduce__(self) -> tuple:
         # copy.copy() and pickle keep the received bytes instead of failing.

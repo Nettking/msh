@@ -47,6 +47,7 @@ from typing import Any
 from xml.etree import ElementTree as ET
 
 from .. import parsing as recorder_parsing
+from ..archive_identity import RawArchiveDecodeError
 from ..model import (
     RAW_BATCH_ISSUE_MALFORMED,
     RAW_BATCH_ISSUE_RAW_MISSING,
@@ -371,6 +372,8 @@ class CanonicalObservationProjection:
         # keeps exactly the semantics the recorder already relies on.
         try:
             xml_text = self.store.read_raw_batch(ref)
+        except RawArchiveDecodeError as exc:
+            return reject(REJECT_PAYLOAD_UNREADABLE, str(exc))
         except MtconnectProtocolError as exc:
             return reject(REJECT_DIGEST_MISMATCH, str(exc))
         except (OSError, gzip.BadGzipFile, EOFError) as exc:

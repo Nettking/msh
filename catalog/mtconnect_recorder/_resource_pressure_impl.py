@@ -40,6 +40,7 @@ from catalog.federation.host_resources import (
     assess_measurement,
 )
 
+from .archive_identity import archive_payload
 from .limits import (
     MAX_COMPATIBILITY_BATCH_BYTES,
     MAX_COMPATIBILITY_STATE_BYTES,
@@ -63,7 +64,6 @@ from .schema_compat import (
 from .storage import (
     _confined_storage_path,
     _observation_storage_day,
-    raw_archive_digest,
 )
 
 RESOURCE_PRESSURE_RETRY_SECONDS = 1.0
@@ -596,7 +596,7 @@ class RecorderResourceGuard:
         completion: bool,
         raw_sha256: str | None = None,
     ) -> tuple[_Requirement, _Requirement]:
-        digest = raw_sha256 or raw_archive_digest(xml_text or "")
+        digest = raw_sha256 or archive_payload(xml_text or "").sha256
         pending_bytes, clear_bytes = _frontier_sizes(
             self._store,
             source_name=source_name,

@@ -161,6 +161,8 @@ class BoundedDurableRecorderStore(_BaseDurableRecorderStore):
                     "sequence": record.get("sequence"),
                     "timestamp": record.get("timestamp"),
                     "received_at": record.get("received_at"),
+                    # L1: the Agent sent no timestamp; received_at is not a substitute.
+                    **({"timestamp_missing": True} if record.get("timestamp") is None else {}),
                     "changed_data_item_id": record.get("data_item_id"),
                     "changed_name": record.get("name"),
                     "changed_category": record.get("category"),
