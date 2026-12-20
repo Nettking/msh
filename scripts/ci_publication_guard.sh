@@ -13,24 +13,32 @@ fi
 floor=4096
 check_available() {
   local mib="$1"
-  if ! [[ "$mib" =~ ^[0-9]+$ ]] || (( mib < floor )); then
-    echo 'CI capacity unavailable or below the publication reserve' >&2
+  if ! [[ "$mib" =~ ^[0-9]+$ ]]; then
+    echo "Cannot read available memory for ${2:-runner}" >&2
     return 1
   fi
-  echo "Available memory before job workload (MiB) $mib"
+  echo "Available memory for ${2:-runner} (MiB) $mib, admission minimum $floor"
+  if (( mib < floor )); then
+    echo 'CI capacity below the publication reserve' >&2
+    return 1
+  fi
 }
 check_windows() {
   local pwsh_path
   pwsh_path=$(command -v powershell.exe || true)
   if [[ -z "$pwsh_path" ]]; then pwsh_path=/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe; fi
   local available
-  available=$("$pwsh_path" -NoProfile -NonInteractive -Command '[math]::Floor((Get-CimInstance Win32_OperatingSystem -Property FreePhysicalMemory).FreePhysicalMemory / 1024)' | tr -d '\r')
-  check_available "$available"
+  available=$("$pwsh_path" -NoProfile -NonInteractive -Command '[math]::Floor((Get-CimInstance Win32_OperatingSystem -Property FreePhysicalMemory).FreePhysicalMemory / 1024)' | tr -d '\r') || { echo 'Windows memory probe failed' >&2; return 1; }
+  check_available "$available" Windows
 }
 case "${RUNNER_OS:?}" in
   Linux)
-    check_available "$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo)"
-    if grep -qi microsoft /proc/sys/kernel/osrelease; then check_windows; fi
+    awk '/^MemTotal:/ {print "Linux capacity (MiB)", int($2/1024)}' /proc/meminfo
+    # WSL has a separate guest limit. Check both budgets before admission.
+    refused=0
+    check_available "$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo)" Linux || refused=1
+    if grep -qi microsoft /proc/sys/kernel/osrelease; then check_windows || refused=1; fi
+    if (( refused )); then exit 1; fi
     ;;
   Windows) check_windows ;;
   *) exit 1 ;;
