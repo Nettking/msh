@@ -166,7 +166,13 @@ def test_pin_revoked_before_mutation(engine, current, monkeypatch):
 def test_windows_host_approval(tmp_path, scenario):
     system32 = Path(os.environ["SystemRoot"]) / "System32"
     powershell = system32 / "WindowsPowerShell/v1.0/powershell.exe"
-    env = {**os.environ, "PATH": str(tmp_path)}
+    # PowerShell 7 can pass its own module path through Python to Windows
+    # PowerShell 5.1, hiding the built-in Get-FileHash command in the fixture.
+    env = {
+        **os.environ,
+        "PATH": str(tmp_path),
+        "PSModulePath": str(powershell.parent / "Modules"),
+    }
     result = subprocess.run(
         [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
          "Bypass", "-File", str(ROOT / "scripts/windows/tests/host_main_approval.ps1"),
