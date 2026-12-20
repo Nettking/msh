@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import sqlite3
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -836,17 +837,20 @@ class RecorderArchiveReconciler:
                     exc.code in FATAL_RECONCILE_CODES or getattr(exc, "_fcp_outbox_fault", False)
                 ):
                     raise
-                if not isinstance(exc, FederationValidationError) or exc.code not in QUARANTINE_CODES:
-                    LOGGER.warning(
-                        "quarantined recorder source %s: %s",
-                        source_name,
-                        getattr(exc, "code", type(exc).__name__),
-                        exc_info=not isinstance(exc, FederationValidationError),
-                    )
-                if not isinstance(exc, FederationValidationError):
+                unexpected = not isinstance(exc, FederationValidationError)
+                if unexpected:
+                    original = type(exc).__name__
                     exc = FederationValidationError(
-                        UNEXPECTED_PUBLICATION_ERROR, type(exc).__name__, "unexpected archive fault"
+                        UNEXPECTED_PUBLICATION_ERROR, original, "unexpected archive fault"
                     )
+                # H4: every quarantine is visible in the log, not only in the cycle report.
+                LOGGER.warning(
+                    "quarantined recorder source %s (%s) at %s; other sources continue",
+                    source_name,
+                    exc.code,
+                    self._quarantine_identity(exc),
+                    exc_info=unexpected,
+                )
                 # One unusable archive item used to end the whole cycle, and
                 # the next cycle failed on the same item again. Nothing after
                 # it was ever published -- not the rest of this source's
@@ -1058,7 +1062,12 @@ class RecorderFederationDeliveryWorker:
         self.cycle_observer = cycle_observer
         self._last_checkpoint_stamp: tuple[int, int] | None = None
         self._reconciled_once = False
+        # H4: a quarantined source is retried after this interval even when no new
+        # capture changes the checkpoint, so a repaired archive resumes publishing.
+        self.quarantine_retry_seconds = 60.0
+        self._quarantine_retry_at: float | None = None
         self._consecutive_failures = 0
+        self._last_failure_code: str | None = None
         self._dropped_reports = 0
         self.last_cycle_stage: str | None = None
         self.cycle_stage_observer: Callable[..., None] | None = None
@@ -1137,6 +1146,10 @@ class RecorderFederationDeliveryWorker:
             force_reconcile
             or not self._reconciled_once
             or stamp != self._last_checkpoint_stamp
+            or (
+                self._quarantine_retry_at is not None
+                and time.monotonic() >= self._quarantine_retry_at
+            )
         )
         reconcile: RecorderReconcileResult | None = None
         startup_probe_pending = self.queue.startup_probe_pending
@@ -1193,6 +1206,11 @@ class RecorderFederationDeliveryWorker:
             # reconciles again rather than losing that wakeup.
             self._last_checkpoint_stamp = stamp
             self._reconciled_once = True
+            self._quarantine_retry_at = (
+                time.monotonic() + self.quarantine_retry_seconds
+                if reconcile.quarantine.total
+                else None
+            )
 
         self._set_cycle_stage("delivery", observer=observer, observation_failed=on_loss, reconcile=reconcile)
         if progress_observer is None:
@@ -1261,6 +1279,15 @@ class RecorderFederationDeliveryWorker:
                 # this required loop forever while every health surface still
                 # reported an ordinary running publisher.
                 self._consecutive_failures += 1
+                code = str(getattr(exc, "code", type(exc).__name__))
+                if self._consecutive_failures == 1 or code != self._last_failure_code:
+                    LOGGER.error(
+                        "recorder publication cycle failed (%s); capture continues and "
+                        "the next cycle retries from durable state",
+                        code,
+                        exc_info=not isinstance(exc, FederationValidationError),
+                    )
+                self._last_failure_code = code
                 self._report(
                     RecorderPublicationCycleReport(
                         result=None,
@@ -1269,7 +1296,13 @@ class RecorderFederationDeliveryWorker:
                     )
                 )
             else:
+                if self._consecutive_failures:
+                    LOGGER.info(
+                        "recorder publication recovered after %d failed cycle(s)",
+                        self._consecutive_failures,
+                    )
                 self._consecutive_failures = 0
+                self._last_failure_code = None
                 self._report(
                     RecorderPublicationCycleReport(result=result)
                 )
