@@ -37,7 +37,7 @@ Commands:
   observer-sync          Run one Observer Phoenix synchronization.
   recorder SOURCES       Run the MTConnect recorder in the foreground.
                          Example: 'IG500=http://host:5000/current'
-  update                 Pull main; restart if running. Rebuild only if dependencies changed.
+  update                 Disabled. Use Federation with a locally approved main commit.
   rebuild                Force a clean Linux environment rebuild.
 USAGE
 }
@@ -346,7 +346,6 @@ main() {
     local lines=""
     local session_pids=""
     local sources=""
-    local update_was_running=false
 
     case "$command_name" in
     doctor)
@@ -440,19 +439,8 @@ main() {
             "$CONTAINER" -- python catalog/standalone-recorder_v2/standalone-recorder_v2.py
         ;;
     update)
-        if container_exists && http_ready; then
-            update_was_running=true
-            stop_server true
-        fi
-        cd "$ROOT"
-        if ! git pull --ff-only; then
-            if [[ "$update_was_running" == "true" ]]; then
-                start_server
-            fi
-            return 1
-        fi
-        FCP_PHONE_RESTART_AFTER_SETUP="$update_was_running" \
-            bash termux/setup-phone.sh --update
+        echo "Direct updates are disabled. Use Federation with a locally approved main commit." >&2
+        return 2
         ;;
     rebuild)
         cd "$ROOT"

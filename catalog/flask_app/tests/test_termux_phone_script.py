@@ -217,7 +217,7 @@ def test_changed_runtime_signature_triggers_rebuild_without_pkg_refresh(tmp_path
     assert signature_path.read_text(encoding="utf-8") != "old-runtime\n"
 
 
-def test_update_stops_before_pull_and_requests_automatic_restart(tmp_path: Path) -> None:
+def test_direct_update_refuses_before_stop_pull_or_setup(tmp_path: Path) -> None:
     marker = tmp_path / "http-ready"
     environment = _phone_environment(tmp_path, marker)
     shell_program = f"""
@@ -240,12 +240,9 @@ main update
         check=False,
     )
 
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == [
-        "stop",
-        "git pull --ff-only",
-        "setup restart=true termux/setup-phone.sh --update",
-    ]
+    assert result.returncode == 2
+    assert not result.stdout
+    assert "Federation" in result.stderr
 
 
 @pytest.mark.parametrize("sample", ["absent", "readme-only", "synthetic-jsonl"])

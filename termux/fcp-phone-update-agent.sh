@@ -134,6 +134,19 @@ ancestor() {
     git -C "$ROOT" merge-base --is-ancestor "$1" "$2" >/dev/null 2>&1
 }
 
+release_approved() {
+    # The operator provisions this file locally, outside version control.
+    # Bash command substitution would discard duplicate trailing newlines.
+    local LC_ALL=C pin="$ROOT/.git/msh-approved-main" size="" value=""
+    [[ -d "$ROOT/.git" && ! -L "$ROOT/.git" && -f "$pin" && ! -L "$pin" ]] || return 1
+    size="$(stat -c '%s' -- "$pin")" || return 1
+    [[ "$size" == 40 || "$size" == 41 || "$size" == 42 ]] || return 1
+    # A successful read to a NUL delimiter means invalid data.
+    if IFS= read -r -d '' value < "$pin"; then return 1; fi
+    [[ "${#value}" == "$size" ]] &&
+        [[ "$value" == "$1" || "$value" == "$1"$'\n' || "$value" == "$1"$'\r\n' ]]
+}
+
 running_commit() {
     local value=""
     if ! curl -fsS "$URL/" >/dev/null 2>&1; then
@@ -151,13 +164,18 @@ INSPECTION_TARGET=""
 INSPECTION_CODE=""
 INSPECTION_MESSAGE=""
 
-inspect_checkout() {
-    local requested_target="$1"
-    local top="" remote="" branch="" status="" approved_tip="" target="" current=""
+inspect_local_checkout() {
+    local LC_ALL=C target="$1" top="" remote="" branch="" status="" current="" git_dir=""
+    INSPECTION_STATE=""
+    INSPECTION_CODE=""
+    INSPECTION_MESSAGE=""
+    INSPECTION_CURRENT=""
+    INSPECTION_TARGET="$target"
 
     top="$(git -C "$ROOT" rev-parse --show-toplevel)" || return 1
-    top="$(cd "$top" && pwd -P)"
-    [[ "$top" == "$ROOT" ]] || {
+    top="$(cd "$top" && pwd -P)" || return 1
+    git_dir="$(git -C "$ROOT" rev-parse --absolute-git-dir)" || return 1
+    [[ "$top" == "$ROOT" && "$git_dir" == "$ROOT/.git" ]] || {
         INSPECTION_STATE="error"; INSPECTION_CODE="unsupported_checkout"; INSPECTION_MESSAGE="The checkout root is not approved."; return 0;
     }
     remote="$(git -C "$ROOT" remote get-url origin)" || return 1
@@ -168,13 +186,12 @@ inspect_checkout() {
     [[ "$branch" == "$APPROVED_BRANCH" ]] || {
         INSPECTION_STATE="error"; INSPECTION_CODE="detached_head"; INSPECTION_MESSAGE="The checkout is not on approved main."; return 0;
     }
-    current="$(git -C "$ROOT" rev-parse --verify 'HEAD^{commit}')"
+    current="$(git -C "$ROOT" rev-parse --verify 'HEAD^{commit}')" || return 1
     current="${current,,}"
     [[ "$current" =~ $OID_RE ]] || return 1
     INSPECTION_CURRENT="$current"
-    INSPECTION_TARGET="$requested_target"
 
-    status="$(git -C "$ROOT" status --porcelain=v1 --untracked-files=all)"
+    status="$(git -C "$ROOT" status --porcelain=v1 --untracked-files=all)" || return 1
     if [[ -n "$status" ]]; then
         INSPECTION_STATE="dirty"
         INSPECTION_CODE="dirty"
@@ -182,24 +199,35 @@ inspect_checkout() {
         return 0
     fi
 
-    git -C "$ROOT" fetch --no-tags origin "$APPROVED_BRANCH" >/dev/null
-    approved_tip="$(git -C "$ROOT" rev-parse --verify 'FETCH_HEAD^{commit}')"
-    approved_tip="${approved_tip,,}"
-    [[ "$approved_tip" =~ $OID_RE ]] || return 1
-    target="${requested_target,,}"
     [[ "$target" =~ $OID_RE ]] || {
         INSPECTION_STATE="error"; INSPECTION_CODE="target_unavailable"; INSPECTION_MESSAGE="The requested target is not an exact commit."; return 0;
     }
-    INSPECTION_TARGET="$target"
-    if ! git -C "$ROOT" cat-file -e "$target^{commit}" 2>/dev/null || ! ancestor "$target" "$approved_tip"; then
+    if ! release_approved "$target"; then
+        INSPECTION_STATE="error"
+        INSPECTION_CODE="release_not_approved"
+        INSPECTION_MESSAGE="The requested commit requires local operator approval."
+    fi
+}
+
+inspect_checkout() {
+    local target="$1" approved_tip="" current=""
+    inspect_local_checkout "$target" || return 1
+    [[ -z "$INSPECTION_STATE" ]] || return 0
+
+    # Bash disables errexit in conditional calls. Never reuse a stale FETCH_HEAD.
+    git -C "$ROOT" fetch --no-tags origin "refs/heads/$APPROVED_BRANCH" >/dev/null || return 1
+    approved_tip="$(git -C "$ROOT" rev-parse --verify 'FETCH_HEAD^{commit}')" || return 1
+    if [[ "$target" != "$approved_tip" ]]; then
         INSPECTION_STATE="error"
         INSPECTION_CODE="target_unavailable"
-        INSPECTION_MESSAGE="The requested target is not reachable from approved main."
+        INSPECTION_MESSAGE="The requested commit is not the current main tip."
         return 0
     fi
 
-    INSPECTION_CODE=""
-    INSPECTION_MESSAGE=""
+    # Approval, HEAD or the worktree may have changed during the fetch.
+    inspect_local_checkout "$target" || return 1
+    [[ -z "$INSPECTION_STATE" ]] || return 0
+    current="$INSPECTION_CURRENT"
     if [[ "$current" == "$target" ]]; then
         INSPECTION_STATE="up_to_date"
     elif ancestor "$current" "$target"; then
@@ -244,7 +272,7 @@ process_request() {
     local processing="$1"
     local guest_path="/app/data/federation/update-agent/$(basename "$processing")"
     local parsed=() request_id="invalid-request" action="check" target="" activate_epoch="0"
-    local running="" current_script_hash="" new_script_hash="" now="0" delay="0" proven=""
+    local running="" current_script_hash="" new_script_hash="" now="0" delay="0"
 
     if ! mapfile -t parsed < <(codec parse-request "$guest_path"); then
         log "Rejected malformed or expired Federation update request."
@@ -265,11 +293,11 @@ process_request() {
         fi
     fi
 
+    running="$(running_commit 2>/dev/null || true)"
     if ! inspect_checkout "$target"; then
         safe_failure "$request_id" "$action" "$target"
         return 0
     fi
-    running="$(running_commit 2>/dev/null || true)"
 
     if [[ "$action" == "check" ]]; then
         write_result "$request_id" "$action" "$INSPECTION_STATE" "$INSPECTION_CURRENT" \
@@ -287,18 +315,20 @@ process_request() {
         ;;
     esac
 
-    current_script_hash="$(sha256sum "$ROOT/termux/fcp-phone-update-agent.sh" | awk '{print $1}')"
-    if [[ "$INSPECTION_STATE" == "update_available" ]]; then
-        git -C "$ROOT" merge --ff-only "$target" >/dev/null
-    fi
-    proven="$(git -C "$ROOT" rev-parse --verify 'HEAD^{commit}')"
-    proven="${proven,,}"
-    [[ "$proven" == "$target" ]] || { safe_failure "$request_id" "$action" "$target"; return 0; }
-    [[ -z "$(git -C "$ROOT" status --porcelain=v1 --untracked-files=all)" ]] || {
+    current_script_hash="$(sha256sum "$ROOT/termux/fcp-phone-update-agent.sh" | awk '{print $1}')" || {
         safe_failure "$request_id" "$action" "$target"; return 0;
     }
+    if [[ "$INSPECTION_STATE" == "update_available" ]]; then
+        if ! release_approved "$target" || ! git -C "$ROOT" merge --ff-only "$target" >/dev/null; then
+            safe_failure "$request_id" "$action" "$target"; return 0
+        fi
+        # Reconfirm main and local approval before activating newly merged code.
+        if ! inspect_checkout "$target" || [[ "$INSPECTION_STATE" != "up_to_date" ]]; then
+            safe_failure "$request_id" "$action" "$target"; return 0
+        fi
+    fi
 
-    if ! FCP_PHONE_RESTART_AFTER_SETUP=true bash "$SETUP_SCRIPT" --update; then
+    if ! release_approved "$target" || ! FCP_PHONE_RESTART_AFTER_SETUP=true bash "$SETUP_SCRIPT" --update; then
         safe_failure "$request_id" "$action" "$target"
         return 0
     fi
@@ -308,9 +338,7 @@ process_request() {
         safe_failure "$request_id" "$action" "$target"
         return 0
     fi
-    proven="$(git -C "$ROOT" rev-parse --verify 'HEAD^{commit}')"
-    proven="${proven,,}"
-    if [[ "$proven" != "$target" || -n "$(git -C "$ROOT" status --porcelain=v1 --untracked-files=all)" ]]; then
+    if ! inspect_local_checkout "$target" || [[ -n "$INSPECTION_STATE" || "$INSPECTION_CURRENT" != "$target" ]]; then
         safe_failure "$request_id" "$action" "$target"
         return 0
     fi
