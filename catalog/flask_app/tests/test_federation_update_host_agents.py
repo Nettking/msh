@@ -52,7 +52,7 @@ def test_windows_agent_has_fixed_safe_mutation_boundary() -> None:
     assert "$request.command" not in text
     assert "$request.arguments" not in text
     assert "$request.remote" not in text
-    assert "[string]$request.branch -ne $ApprovedBranch" in text
+    assert "[string]$request.branch -cne $ApprovedBranch" in text
 
 
 def test_posix_agent_never_executes_peer_supplied_process_shape() -> None:

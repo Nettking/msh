@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -134,10 +135,41 @@ def running_commit(root: Path) -> str | None:
         return None
 
 
+def approved_main_pin(root: Path) -> str:
+    """Read a local operator approval, never a file from the working tree."""
+    if any(os.environ.get(k) for k in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")):
+        raise RuntimeError("release_not_approved")
+    try:
+        directory = os.open(root / ".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(
+                "msh-approved-main",
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=directory,
+            )
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or not 40 <= info.st_size <= 42:
+                    raise RuntimeError("release_not_approved")
+                raw = os.read(fd, 43)
+                if len(raw) != info.st_size:
+                    raise RuntimeError("release_not_approved")
+            finally:
+                os.close(fd)
+        finally:
+            os.close(directory)
+    except OSError:
+        raise RuntimeError("release_not_approved") from None
+    if not re.fullmatch(rb"[0-9a-f]{40}(?:\r?\n)?", raw):
+        raise RuntimeError("release_not_approved")
+    return raw[:40].decode("ascii")
+
+
 def inspect_checkout(
     root: Path,
     requested_target: str | None,
 ) -> dict[str, str | None]:
+    pin = approved_main_pin(root)
     top = Path(git(root, "rev-parse", "--show-toplevel").stdout.strip()).resolve()
     if top != root:
         raise RuntimeError("unsupported_checkout")
@@ -164,11 +196,13 @@ def inspect_checkout(
             "code": "dirty",
             "message": "Local changes must be reviewed before updating.",
         }
-    git(root, "fetch", "--no-tags", "origin", APPROVED_BRANCH)
+    git(root, "fetch", "--no-tags", "origin", "refs/heads/main")
     approved_tip = git(root, "rev-parse", "--verify", "FETCH_HEAD^{commit}").stdout.strip().lower()
-    target = requested_target.lower() if requested_target else approved_tip
-    if not OID_RE.fullmatch(target):
+    target = requested_target if requested_target is not None else approved_tip
+    if not OID_RE.fullmatch(target) or target != approved_tip:
         raise RuntimeError("target_unavailable")
+    if target != pin or target != approved_main_pin(root):
+        raise RuntimeError("release_not_approved")
     if (
         git(root, "cat-file", "-e", f"{target}^{{commit}}", check=False).returncode
         or not ancestor(root, target, approved_tip)
@@ -675,6 +709,10 @@ def process_once(root: Path, request_file: Path, result_file: Path) -> bool:
                 ),
             )
             return True
+        # A check is never an activation grant. Even an already-current
+        # checkout can rebuild and replace services.
+        if approved_main_pin(root) != target:
+            raise RuntimeError("release_not_approved")
         if inspection["state"] == "update_available":
             git(root, "merge", "--ff-only", target)
         proven = git(root, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip().lower()
@@ -687,6 +725,8 @@ def process_once(root: Path, request_file: Path, result_file: Path) -> bool:
             "--untracked-files=all",
         ).stdout:
             raise RuntimeError("dirty_build_context")
+        if approved_main_pin(root) != target:
+            raise RuntimeError("release_not_approved")
         env = os.environ.copy()
         env["FCP_BUILD_COMMIT"] = target
         preflight_disk(root, env)
@@ -699,6 +739,8 @@ def process_once(root: Path, request_file: Path, result_file: Path) -> bool:
             timeout=900,
         )
         prune_build_cache(root, env)
+        if approved_main_pin(root) != target:
+            raise RuntimeError("release_not_approved")
         subprocess.run(
             ["docker", "compose", "up", "-d", "relay", "recorder"],
             cwd=root,
@@ -773,11 +815,13 @@ def process_once(root: Path, request_file: Path, result_file: Path) -> bool:
         )
         return True
     except Exception as exc:  # noqa: BLE001 - emit only safe result text
+        refusal = str(exc) if str(exc) in {"release_not_approved", "target_unavailable"} else None
         current = None
-        try:
-            current = git(root, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip().lower()
-        except Exception:  # noqa: BLE001
-            pass
+        if not refusal:
+            try:
+                current = git(root, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip().lower()
+            except Exception:  # noqa: BLE001
+                current = None
         write_result(
             result_file,
             request_id=(
@@ -787,8 +831,8 @@ def process_once(root: Path, request_file: Path, result_file: Path) -> bool:
             state="error",
             current=current,
             target=target,
-            running=running_commit(root),
-            code="host_update_failed",
+            running=None if refusal else running_commit(root),
+            code=refusal or "host_update_failed",
             message=(
                 "The host update agent stopped safely before it could verify "
                 "the requested runtime."

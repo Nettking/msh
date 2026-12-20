@@ -72,8 +72,13 @@ function Test-ApplyRequest([string]$Path) {
     return $null -ne (Get-ApplyRequestIdentity $Path)
 }
 
-function Invoke-PostBuildCachePrune {
+function Invoke-PostBuildCachePrune([string]$BuildOutput, [string]$ExpectedCommit) {
     try {
+        # The controlled builder writes the per-request marker only after
+        # verifying the images and proving the checkout is still clean.
+        if (-not (Test-Path -LiteralPath $BuildOutput -PathType Leaf)) { return $false }
+        $built = [IO.File]::ReadAllText($BuildOutput).Trim()
+        if ($built -cne $ExpectedCommit -or $built -cnotmatch $OidPattern) { return $false }
         & docker builder prune --force "--keep-storage=$BuildCacheKeepBytes" | Out-Null
         if ($LASTEXITCODE -ne 0) {
             Write-Warning "FCP update cache cleanup returned exit code $LASTEXITCODE."
@@ -356,7 +361,7 @@ try {
             $engineExit = $LASTEXITCODE
 
             if ($isApply) {
-                Invoke-PostBuildCachePrune | Out-Null
+                Invoke-PostBuildCachePrune $buildOutput $applyIdentity.TargetCommit | Out-Null
                 Reconcile-FailedActivation -DockerExe $realDocker -PreviousCommit $previousRunning `
                     -PhaseFile $activationPhaseFile `
                     -ExpectedRequestId ([string]$applyIdentity.RequestId) `

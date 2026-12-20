@@ -163,6 +163,36 @@ function Test-Ancestor {
     return $false
 }
 
+# Keep this reader identical in the host engine and standalone migration tool.
+function Get-ApprovedMainPin([string]$Root) {
+    try {
+        if ($env:GIT_DIR -or $env:GIT_COMMON_DIR -or $env:GIT_WORK_TREE) {
+            throw 'release_not_approved'
+        }
+        $directory = [IO.DirectoryInfo]::new((Join-Path $Root '.git'))
+        if (-not $directory.Exists -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'release_not_approved'
+        }
+        $file = [IO.FileInfo]::new((Join-Path $directory.FullName 'msh-approved-main'))
+        $forbidden = [IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Device
+        if (-not $file.Exists -or ($file.Attributes -band $forbidden)) {
+            throw 'release_not_approved'
+        }
+        $stream = $file.OpenRead()
+        try {
+            if ($stream.Length -lt 40 -or $stream.Length -gt 42) { throw 'release_not_approved' }
+            $bytes = [byte[]]::new(43)
+            $count = $stream.Read($bytes, 0, $bytes.Length)
+            if ($count -ne $stream.Length) { throw 'release_not_approved' }
+            $value = [Text.Encoding]::ASCII.GetString($bytes, 0, $count)
+        }
+        finally { $stream.Dispose() }
+        if ($value -cnotmatch '\A[0-9a-f]{40}(?:\r?\n)?\z') { throw 'release_not_approved' }
+        return $value.Substring(0, 40)
+    }
+    catch { throw 'release_not_approved' }
+}
+
 function Get-DefaultDataDirectory {
     param([Parameter(Mandatory = $true)][string]$Root)
 
@@ -233,6 +263,7 @@ try {
         throw "Repository path is not a directory: $root"
     }
 
+    $approval = Get-ApprovedMainPin $root
     $git = Resolve-Application -Name "git"
     $docker = Resolve-Application -Name "docker"
     $powershell = Resolve-Application -Name "powershell"
@@ -255,7 +286,7 @@ try {
     $branch = Get-SingleLine -Result (
         Invoke-Native -FilePath $git -Arguments @("-C", $root, "symbolic-ref", "--quiet", "--short", "HEAD")
     ) -Operation "Git branch validation"
-    if ($branch -ne $ApprovedBranch) {
+    if ($branch -cne $ApprovedBranch) {
         throw "Migration stopped: the checkout must be on main. Current branch: $branch"
     }
 
@@ -285,7 +316,7 @@ try {
 
     Write-Host "Fetching approved main..."
     $fetch = Invoke-Native -FilePath $git -Arguments @(
-        "-C", $root, "fetch", "--no-tags", $ApprovedRemote, $ApprovedBranch
+        "-C", $root, "fetch", "--no-tags", $ApprovedRemote, "refs/heads/main"
     )
     Require-Success -Result $fetch -Operation "Git fetch of approved main"
 
@@ -296,6 +327,9 @@ try {
         throw "Migration stopped: approved main did not resolve to an immutable commit."
     }
     $target = $target.ToLowerInvariant()
+    if ($target -cne $approval -or $target -cne (Get-ApprovedMainPin $root)) {
+        throw 'release_not_approved'
+    }
 
     $requiredTargetFiles = @(
         "start.cmd",
@@ -327,6 +361,7 @@ try {
         }
 
         Write-Host "Fast-forwarding the legacy checkout to the approved target..."
+        if ((Get-ApprovedMainPin $root) -cne $target) { throw 'release_not_approved' }
         $merge = Invoke-Native -FilePath $git -Arguments @(
             "-C", $root, "merge", "--ff-only", $target
         )
@@ -368,6 +403,7 @@ try {
 
     Write-Host ""
     Write-Host "Starting the current FCP resume path..."
+    if ((Get-ApprovedMainPin $root) -cne $target) { throw 'release_not_approved' }
     Write-Host "Saved identity, Federation membership, evidence, data, models, and Docker volumes are retained."
     $previousPreference = $ErrorActionPreference
     try {

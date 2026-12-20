@@ -474,7 +474,38 @@ function Test-Ancestor([string]$Older, [string]$Newer) {
     return $result.ExitCode -eq 0
 }
 
+# Keep this reader identical in the host engine and standalone migration tool.
+function Get-ApprovedMainPin([string]$Root) {
+    try {
+        if ($env:GIT_DIR -or $env:GIT_COMMON_DIR -or $env:GIT_WORK_TREE) {
+            throw 'release_not_approved'
+        }
+        $directory = [IO.DirectoryInfo]::new((Join-Path $Root '.git'))
+        if (-not $directory.Exists -or ($directory.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'release_not_approved'
+        }
+        $file = [IO.FileInfo]::new((Join-Path $directory.FullName 'msh-approved-main'))
+        $forbidden = [IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Device
+        if (-not $file.Exists -or ($file.Attributes -band $forbidden)) {
+            throw 'release_not_approved'
+        }
+        $stream = $file.OpenRead()
+        try {
+            if ($stream.Length -lt 40 -or $stream.Length -gt 42) { throw 'release_not_approved' }
+            $bytes = [byte[]]::new(43)
+            $count = $stream.Read($bytes, 0, $bytes.Length)
+            if ($count -ne $stream.Length) { throw 'release_not_approved' }
+            $value = [Text.Encoding]::ASCII.GetString($bytes, 0, $count)
+        }
+        finally { $stream.Dispose() }
+        if ($value -cnotmatch '\A[0-9a-f]{40}(?:\r?\n)?\z') { throw 'release_not_approved' }
+        return $value.Substring(0, 40)
+    }
+    catch { throw 'release_not_approved' }
+}
+
 function Inspect-Checkout([AllowNull()][string]$RequestedTarget) {
+    $approval = Get-ApprovedMainPin $RepoRoot
     $top = (Last-Text (Invoke-Git @('rev-parse', '--show-toplevel'))).Trim()
     if ((Normalize-DirectoryPath $top) -ne $RepoRoot) { throw 'unsupported_checkout' }
     $remote = (Last-Text (Invoke-Git @('remote', 'get-url', 'origin'))).Trim()
@@ -482,7 +513,7 @@ function Inspect-Checkout([AllowNull()][string]$RequestedTarget) {
     $branch = (Last-Text (
         Invoke-Git @('symbolic-ref', '--quiet', '--short', 'HEAD')
     )).Trim()
-    if ($branch -ne $ApprovedBranch) { throw 'detached_head' }
+    if ($branch -cne $ApprovedBranch) { throw 'detached_head' }
     $current = (Last-Text (
         Invoke-Git @('rev-parse', '--verify', 'HEAD^{commit}')
     )).Trim().ToLowerInvariant()
@@ -494,12 +525,15 @@ function Inspect-Checkout([AllowNull()][string]$RequestedTarget) {
             code='dirty'; message='Local changes must be reviewed before updating.'
         }
     }
-    Invoke-Git @('fetch', '--no-tags', 'origin', $ApprovedBranch) | Out-Null
+    Invoke-Git @('fetch', '--no-tags', 'origin', 'refs/heads/main') | Out-Null
     $approvedTip = (Last-Text (
         Invoke-Git @('rev-parse', '--verify', 'FETCH_HEAD^{commit}')
     )).Trim().ToLowerInvariant()
     $target = if ($RequestedTarget) { $RequestedTarget.ToLowerInvariant() } else { $approvedTip }
-    if ($target -notmatch $OidPattern) { throw 'target_unavailable' }
+    if ($target -notmatch $OidPattern -or $target -cne $approvedTip) { throw 'target_unavailable' }
+    if ($target -cne $approval -or $target -cne (Get-ApprovedMainPin $RepoRoot)) {
+        throw 'release_not_approved'
+    }
     $targetProbe = Invoke-ExternalResult 'git' @(
         '-C', $RepoRoot, 'cat-file', '-e', "$target^{commit}"
     )
@@ -616,7 +650,7 @@ function Process-Request {
         if ($action -notin @('check', 'apply')) { throw 'malformed_action' }
         if (
             [string]$request.repository -ne $ApprovedRepository -or
-            [string]$request.branch -ne $ApprovedBranch
+            [string]$request.branch -cne $ApprovedBranch
         ) { throw 'unapproved_source' }
         if (
             $action -eq 'apply' -and
@@ -681,6 +715,8 @@ function Process-Request {
                 -Message $message
             return $true
         }
+        # Even an already-current checkout can replace running services.
+        if ((Get-ApprovedMainPin $RepoRoot) -cne $target) { throw 'release_not_approved' }
         if ($inspection.state -eq 'update_available') {
             Invoke-Git @('merge', '--ff-only', $target) | Out-Null
         }
@@ -692,12 +728,14 @@ function Process-Request {
         if (($buildStatus -join '').Length -gt 0) { throw 'dirty_build_context' }
 
         Preserve-RelayVolumeSelection | Out-Null
+        if ((Get-ApprovedMainPin $RepoRoot) -cne $target) { throw 'release_not_approved' }
         $env:FCP_BUILD_COMMIT = $target
         Assert-DiskPreflight
         Invoke-External 'docker' @(
             'compose', 'build', 'relay', 'flask', 'recorder'
         ) | Out-Null
         Invoke-BuildCachePrune | Out-Null
+        if ((Get-ApprovedMainPin $RepoRoot) -cne $target) { throw 'release_not_approved' }
         Invoke-External 'docker' @(
             'compose', 'up', '-d', 'relay', 'recorder'
         ) | Out-Null
@@ -740,13 +778,18 @@ function Process-Request {
         ) { $requestId } else { 'invalid-request' }
         $safeAction = if ($action -in @('check', 'apply')) { $action } else { 'unknown' }
         $current = $null
-        try {
-            $current = (Last-Text (
-                Invoke-Git @('rev-parse', '--verify', 'HEAD^{commit}')
-            )).Trim().ToLowerInvariant()
+        $running = $null
+        $failureCode = $_.Exception.Message
+        if ($failureCode -notin @('release_not_approved', 'target_unavailable')) {
+            $failureCode = 'host_update_failed'
+            try {
+                $current = (Last-Text (
+                    Invoke-Git @('rev-parse', '--verify', 'HEAD^{commit}')
+                )).Trim().ToLowerInvariant()
+            }
+            catch {}
+            $running = Get-RunningCommit
         }
-        catch {}
-        $running = Get-RunningCommit
         Write-AgentResult `
             -RequestId $safeRequestId `
             -Action $safeAction `
@@ -754,7 +797,7 @@ function Process-Request {
             -CurrentCommit $current `
             -TargetCommit $target `
             -RunningCommit $running `
-            -Code 'host_update_failed' `
+            -Code $failureCode `
             -Message 'The host update agent stopped safely before it could verify the requested runtime.'
         Write-Warning "FCP update request failed: $($_.Exception.Message)"
         return $true
