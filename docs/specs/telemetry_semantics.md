@@ -29,6 +29,13 @@ gap records. The wide views are conveniences.
   (`timestamp: null`, `timestamp_missing: true`) and keeps the text in
   `timestamp_invalid`. Storage used to reject such a batch on every retry while the
   source's later batches waited behind it (E3).
+- The storage contract reads a final lower-case `z` exactly as an upper-case `Z`; RFC 3339
+  (section 5.6) allows both, and a lower-case `t`. Such a timestamp is published as sent
+  (N4).
+- `timestamp_invalid` follows the rule for every other published text field: printable
+  text of at most 512 bytes is published as sent; anything else (control characters, lone
+  surrogates, longer text, numbers, lists) is published JSON-escaped as ASCII and cut to
+  512 characters. The local files keep the exact value (N4).
 - `received_at` is the time the recorder received the batch. Replays keep the original
   value from the raw manifest (M2).
 - Consumers parse every value independently as ISO 8601, never with a format inferred
@@ -82,7 +89,16 @@ Manifests and recovery pointers also record `decoded_sha256`, the SHA-256 of the
 batch was parsed from. Replay fails when the recorded `raw_encoding` and
 `raw_decode_errors` no longer turn the archived bytes into that text, so a changed setting
 is detected instead of replayed silently as different text (E7). Manifests and pointers
-written before this field existed are replayed as before.
+written before this field existed are replayed as before. The digest is taken after leading
+byte-order marks and surrounding whitespace are removed until nothing changes, at capture
+and at replay alike; one pass at capture and two at replay rejected plain-text batches with
+whitespace before a byte-order mark (N1).
+
+Every component obtains a batch's identity from `archive_identity.archive_payload`,
+Federation's recorder storage adapter included, which used to name a prepared delivery by
+the text re-encoded as UTF-8 (N2). Received text keeps its received-bytes identity also when
+it was created through the other package name of the recorder (`mtconnect_recorder` and
+`catalog.mtconnect_recorder`).
 
 ## Values (M4)
 
@@ -165,7 +181,12 @@ reconcile code (E2). Outbox faults are the exception, because delivery uses the 
 A local integrity error in one source's files - an unreadable or inconsistent publication
 frontier record, raw archive or manifest - quarantines that source with
 `recorder-local-integrity-error`, logged as an error. It used to end the cycle for every
-source (R1).
+source (R1). When every source (two or more) fails a local integrity check - an unreadable
+publication state root, say - the fault is the environment, not one source's files: the
+cycle fails with `recorder-publication-systemic-error`, and rows already in the outbox are
+still delivered (N3). With a single source the rule cannot apply: the source is quarantined,
+logged as an error, and the cycle reports `degraded`. Alert on `degraded` as well as on
+`failing`.
 
 ## Checkpoints (M2)
 
@@ -192,8 +213,29 @@ checkpoint is retried and then fails the service rather than triggering a replay
   unreadable Agent timestamps; that recorder's publication would wait until the mirror is
   upgraded (D7).
 - The upgrade does not rewrite rows already in a recorder's outbox: a re-derived chunk
-  keeps the outbox version. Rows that storage rejected before the upgrade, for example for
-  an unreadable timestamp, still need an operator.
+  keeps the outbox version. A batch enqueued before the upgrade with an Agent timestamp
+  storage cannot read, or a re-derived chunk storage refuses (R2), is rejected on every
+  attempt and holds back its dataset. Resolve such rows with
+  `scripts/recorder_outbox_rows.py` once every storage and mirror node runs the new version
+  (N5). Nothing has to be stopped.
+  1. List the rows storage has rejected:
+     `python scripts/recorder_outbox_rows.py list --outbox <outbox.sqlite3> --created-before <time of the upgrade, with its UTC offset>`.
+     The database is opened read-only. Each line names the row, dataset, sequence range,
+     attempts, enqueue time, and the code and payload field of its last error; never
+     observation content or error text. Keep the output local.
+  2. A timestamp rejection shows `error=invalid-request` (production storage) or
+     `error=invalid-telemetry-timestamp` (a local mirror) with
+     `field=content.observations[<n>].timestamp`. Only a row that storage rejected with a
+     code can be retired; a row waiting behind it, a pending acknowledgement or a retryable
+     failure is refused.
+  3. Show what would happen with
+     `retire --outbox <outbox.sqlite3> --outbox-id <id> --expect-error <code>`, then repeat
+     with `--yes`. The withdrawal is one transaction that re-checks that the row is still
+     pending with the same code, field and content.
+  4. The dataset's later rows are delivered in the next cycle. The withdrawn batch stays in
+     the local archive and is not enqueued again. Publication health reports `degraded`
+     until the row is returned to delivery with
+     `reinstate --outbox <outbox.sqlite3> --outbox-id <id> --yes`.
 - Roll back in the reverse order: recorders first, then storage and mirror nodes.
 - Raw archives written by the remediated recorder hold the exact bytes the Agent sent,
   which need not be UTF-8, and lenient archives (`raw_decode_errors: "replace"`). Code
@@ -211,7 +253,17 @@ checkpoint is retried and then fails the service rather than triggering a replay
 - A raw manifest without `received_at` (none of the current versions writes one) replays
   with the replay time as receipt time and is filed under the replay day (E8).
 - A chunk whose re-derived content differs from what storage already holds is refused by
-  storage; its dataset waits behind it until an operator resolves it (R2).
+  storage; its dataset waits behind it until an operator withdraws it with the outbox tool
+  (R2, N5).
+- A withdrawn row's sequences are missing from the federated mirror; the local archive keeps
+  them. Publishing such a batch's normalised content under a new identity (a repair rather
+  than a withdrawal) is not implemented (N5).
+- The storage contract reads timestamps with Python's `datetime.fromisoformat` after mapping
+  the `Z` or `z` designator to `+00:00`, as it did before the remediation. It therefore also
+  accepts ISO 8601 forms outside RFC 3339 (basic format, week dates, no seconds, a space
+  separator, more than six fractional digits) and a stray `z` before an offset. Publisher
+  and storage use the same function, so no batch is held back by it; a consumer with a
+  stricter RFC 3339 parser can refuse such values (pre-existing).
 - The canonical projection gives rows without an Agent timestamp the batch receive time
   (`timestamp_source = "batch"`, R3).
 - After an Agent restart, archives of the previous instance that were not yet published
