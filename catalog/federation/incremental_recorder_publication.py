@@ -381,11 +381,12 @@ class IncrementalRecorderArchiveReconciler(RecorderArchiveReconciler):
 
         variants: dict[tuple[int, int, int], PendingPublication] = {}
         superseded: list[PendingPublication] = []
-        for pending in self._pending_for_source(
+        page = self._pending_for_source(
             source_name,
             checkpoint,
             limit=pending_limit,
-        ):
+        )
+        for pending in page:
             ref = pending.ref
             identity = (ref.first_sequence, ref.last_sequence, ref.next_sequence)
             current = variants.get(identity)
@@ -422,6 +423,7 @@ class IncrementalRecorderArchiveReconciler(RecorderArchiveReconciler):
             ),
         )
 
+        advanced = bool(superseded)
         for pending in ordered:
             ref: RawBatchRef = pending.ref
             archive_source_name = pending.archive_source_name
@@ -537,6 +539,13 @@ class IncrementalRecorderArchiveReconciler(RecorderArchiveReconciler):
             # the pointer intact because control never reaches this line.
             self._observe_stage("pending-retirement", archive_source_name)
             self.frontier.retire(pending)
+            advanced = True
+
+        # RB1-b: a stopped recorder will never advance its checkpoint again.
+        # Pay for at most one more bounded page per cycle. Never busy-loop on
+        # uncommitted records or a quarantined source.
+        if advanced and len(page) == pending_limit:
+            counters["continue_discovery"] = 1
 
 
 __all__ = [

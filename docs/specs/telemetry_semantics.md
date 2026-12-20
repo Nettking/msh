@@ -241,9 +241,13 @@ critical <= pressure <= warning; an invalid setting is logged and the defaults a
   storage cannot read, or a re-derived chunk storage refuses (R2), is rejected on every
   attempt and holds back its dataset. Resolve such rows with
   `scripts/recorder_outbox_rows.py` once every storage and mirror node runs the new version
-  (N5). Nothing has to be stopped.
+  (N5). Use the repository root and the matching environment. Listing and dry runs
+  are read-only. Before any confirmed withdrawal or reinstatement, pause all publishers
+  using that outbox and finish in-flight requests. Reconcile uncertain results with
+  storage first. A transaction protects local state, but a remote commit may already
+  have happened. Resume only after verifying the outcome.
   1. List the rows storage has rejected:
-     `python scripts/recorder_outbox_rows.py list --outbox <outbox.sqlite3> --created-before <time of the upgrade, with its UTC offset>`.
+     `python -m scripts.recorder_outbox_rows list --outbox <outbox.sqlite3> --created-before <time of the upgrade, with its UTC offset>`.
      The database is opened read-only. Each line names the row, dataset, sequence range,
      attempts, enqueue time, and the code and payload field of its last error; never
      observation content or error text. Keep the output local.
@@ -264,28 +268,56 @@ critical <= pressure <= warning; an invalid setting is logged and the defaults a
      the local archive and is not enqueued again. Publication health reports `degraded`
      until the row is returned to delivery with
      `reinstate --outbox <outbox.sqlite3> --outbox-id <id> --yes`.
-- Roll back in the reverse order: recorders first, then storage and mirror nodes, with one
-  check in between (RB1). Storage from before the remediation rejects a row whose
-  observations carry `timestamp: null` or a final lower-case `z`, which a remediated
-  recorder enqueues, on every attempt, and its dataset waits behind it; the old code has no
-  tool to withdraw it. After the recorders are rolled back and before any storage or mirror
-  node is, run on every recorder, from a checkout of the remediated code (the outbox schema
-  is unchanged):
-  `python scripts/recorder_outbox_rows.py rollback-check --outbox <outbox.sqlite3>`.
-  It reads only. Exit status 3 lists such rows: keep storage and mirror nodes on the new
-  version until they are delivered, and run the check again. Roll storage and mirror nodes
-  back only when every recorder reports none.
+- **Before downgrading any recorder (RB1-b)**, quiesce capture and commit the final
+  checkpoint. Preserve it. Let the remediated publisher reconcile and deliver while
+  storage and mirrors remain upgraded. A full 64-marker page that made progress now
+  schedules another bounded pass even when the checkpoint stops changing. Do not infer
+  completion from health, an empty outbox or a compatibility check alone.
+  1. Resolve blocked migrations, quarantines and delivery failures. Once drained,
+     quiesce all writers, including publisher and operator tools. Where capture and
+     publication share a lifecycle, quiesce upstream input first or keep the new
+     version until safe separation is possible. Do not stop services as a test.
+  2. Use the actual recorder data root, final checkpoint, outbox and destination
+     identities. From the remediated checkout run on every recorder, keeping
+     identifiers and output local:
+
+     ```text
+     python -m scripts.recorder_outbox_rows rollback-ready --quiesced --data-dir <data> --checkpoint <checkpoint.json> --outbox <outbox.sqlite3> --session-id <session> --group-id <group> --recorder-node-id <node>
+     ```
+
+     This offline check reads metadata and local receipts. It checks all discovery
+     markers, active migrations, checkpoint coverage, raw file and manifest pairs,
+     and compacted completion receipts across sources and instances. Active ranges
+     and recorded gaps must reach the checkpoint continuously from the earliest
+     surviving evidence. Prefix loss cannot be excluded from that evidence alone.
+     Corrupt receipts, unsupported schema, uncompacted legacy completions and
+     ambiguous overlap block the check. It reads no
+     observation payloads. Budget a metadata scan of the archive and indexed receipt
+     lookups. The quiescence flag is an operator assertion, not a lock. No writes
+     may resume between checking and downgrade. Repeat after any change.
+  3. Require exit 0 everywhere. Exit 3 or any error blocks downgrade. Unsupported
+     layouts, missing evidence, previous instances without receipts, superseded
+     raw variants without receipts, destination changes or withdrawn rows require
+     investigation. Keep the new version and preserve evidence. Never remove
+     markers or fabricate receipts to pass. This check establishes local delivery
+     records, not continuing remote availability.
+  4. Run `python -m scripts.recorder_outbox_rows rollback-check --outbox <outbox.sqlite3>`
+     before recorder downgrade and again after it, before downgrading storage and
+     mirrors (RB1). Require exit 0. This narrower check flags queued null or lower-case
+     z timestamps incompatible with old storage. Exit 3 requires investigation on
+     the upgraded stack. An old publisher can enqueue unreadable text rejected by
+     both versions. Rolling forward alone cannot rewrite such a payload.
 - The mirror's views follow the rules of the version that last wrote them (RB2). A mirror
   from before the remediation carries values across gaps (H3), drops the missing-timestamp
   flag and uses the old signal columns (M3), so do not use mirror views written while it
   runs. The telemetry product service (`FederatedTelemetryProductBridge`) rebuilds every
   view from the mirror's verified index in the first synchronisation pass after it starts
-  that reaches the mirror (the storage authority must be reachable); after rolling forward,
+  with readable coordinator status from the relay, even if storage is unavailable. After rolling forward,
   confirm that this has happened, or rebuild with
   `python -c "from pathlib import Path; from catalog.federation.telemetry_mirror import FederatedTelemetryMirror as M; print(M(Path('<mirror directory>')).rebuild_materializations())"`.
 - Data captured while a recorder runs the old code follows the old rules: receipt time
   substituted for a missing Agent timestamp (L1), non-UTF-8 responses mis-decoded (M1),
-  oversized items stalling a source (H1). Treat a rollback window as its own period in
+  oversized items stalling a source (H1) and malformed timestamps blocking delivery (E3). Treat a rollback window as its own period in
   analyses.
 - Raw archives written by the remediated recorder hold the exact bytes the Agent sent,
   which need not be UTF-8, and lenient archives (`raw_decode_errors: "replace"`). Code

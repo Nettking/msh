@@ -321,6 +321,8 @@ class RecorderReconcileResult:
     quarantine: QuarantineSummary = QuarantineSummary()
     #: Batches already in the outbox whose re-derived content differs (H4).
     divergent_existing: int = 0
+    # A bounded page made progress but may not have exhausted discovery (RB1-b).
+    continue_discovery: bool = False
 
 
 @dataclass(frozen=True)
@@ -996,6 +998,7 @@ class RecorderArchiveReconciler:
             enqueued=counters["enqueued"],
             already_enqueued=counters["existing"],
             divergent_existing=counters.get("divergent", 0),
+            continue_discovery=bool(counters.get("continue_discovery")),
             quarantine=QuarantineSummary(
                 total=len(quarantined),
                 sources=tuple(quarantined[:MAX_REPORTED_QUARANTINED_SOURCES]),
@@ -1186,6 +1189,7 @@ class RecorderFederationDeliveryWorker:
         self.cycle_observer = cycle_observer
         self._last_checkpoint_stamp: tuple[int, int] | None = None
         self._reconciled_once = False
+        self._continue_discovery = False
         # H4: a quarantined source is retried after this interval even when no new
         # capture changes the checkpoint, so a repaired archive resumes publishing.
         self.quarantine_retry_seconds = 60.0
@@ -1270,6 +1274,7 @@ class RecorderFederationDeliveryWorker:
         stamp = self._checkpoint_stamp()
         changed = (
             force_reconcile
+            or self._continue_discovery
             or not self._reconciled_once
             or stamp != self._last_checkpoint_stamp
             or (
@@ -1343,6 +1348,7 @@ class RecorderFederationDeliveryWorker:
                 # reconciles again rather than losing that wakeup.
                 self._last_checkpoint_stamp = stamp
                 self._reconciled_once = True
+                self._continue_discovery = reconcile.continue_discovery
                 self._quarantine_retry_at = (
                     time.monotonic() + self.quarantine_retry_seconds
                     if reconcile.quarantine.total

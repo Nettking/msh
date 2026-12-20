@@ -8,11 +8,12 @@ upgraded yet (D7); meanwhile the row holds back its dataset. This tool shows tho
 and withdraws one when an operator decides to. Before storage or mirror nodes are rolled
 back, it also finds rows that storage from before the remediation would reject (RB1).
 
-    python scripts/recorder_outbox_rows.py list --outbox <outbox.sqlite3> [--created-before <ISO time>]
-    python scripts/recorder_outbox_rows.py retire --outbox <outbox.sqlite3> --outbox-id 17 \\
+    python -m scripts.recorder_outbox_rows list --outbox <outbox.sqlite3> [--created-before <ISO time>]
+    python -m scripts.recorder_outbox_rows retire --outbox <outbox.sqlite3> --outbox-id 17 \\
         --expect-error invalid-request --yes
-    python scripts/recorder_outbox_rows.py reinstate --outbox <outbox.sqlite3> --outbox-id 17 --yes
-    python scripts/recorder_outbox_rows.py rollback-check --outbox <outbox.sqlite3>
+    python -m scripts.recorder_outbox_rows reinstate --outbox <outbox.sqlite3> --outbox-id 17 --yes
+    python -m scripts.recorder_outbox_rows rollback-ready --help  # before recorder rollback
+    python -m scripts.recorder_outbox_rows rollback-check --outbox <outbox.sqlite3>
 
 ``list`` and ``rollback-check`` open the database read-only and print identifiers,
 sequence ranges, attempt counts, when each row was enqueued, and the code and payload field
@@ -319,10 +320,39 @@ def main(argv: list[str] | None = None) -> int:
     reinstate.add_argument("--yes", action="store_true")
     rollback = commands.add_parser(
         "rollback-check",
-        help="undelivered rows that storage from before the remediation would reject; exit status 3 if any",
+        help="storage compatibility only. Run rollback-ready before any recorder downgrade",
     )
     rollback.add_argument("--outbox", type=Path, required=True)
+    ready = commands.add_parser(
+        "rollback-ready", help="offline pre-recorder rollback gate, exit 3 unless delivery is proven",
+    )
+    ready.add_argument("--quiesced", action="store_true", required=True,
+                       help="confirm capture and publishers have stopped and writes have finished")
+    for option in ("outbox", "data-dir", "checkpoint"):
+        ready.add_argument("--" + option, type=Path, required=True)
+    for option in ("session-id", "group-id", "recorder-node-id"):
+        ready.add_argument("--" + option, required=True)
     args = parser.parse_args(argv)
+
+    if args.command == "rollback-ready":
+        from catalog.federation.recorder_publication import RecorderPublicationTarget
+        from catalog.mtconnect_recorder.publication_frontier import _is_reparse_point
+        from scripts.recorder_rollback import RollbackBlocked, verify_quiescent
+
+        try:
+            if _is_reparse_point(args.outbox) or not args.outbox.is_file():
+                raise RollbackBlocked("missing or linked outbox")
+            target = RecorderPublicationTarget(args.session_id, args.group_id, args.recorder_node_id)
+            with _read_only(args.outbox) as db:
+                count = verify_quiescent(db, args.checkpoint, args.data_dir, target)
+        except RollbackBlocked as exc:
+            print(f"rollback blocked: {exc}")
+            return 3
+        except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, RuntimeError, OverflowError):
+            print("rollback blocked: unreadable or inconsistent recorder state")
+            return 3
+        print(f"verified delivery receipts for {count} captured batches while quiesced")
+        return 0
 
     if args.command == "list":
         if args.created_before is not None and args.created_before.utcoffset() is None:
