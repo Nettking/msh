@@ -49,7 +49,32 @@ _TRUSTED_REPOSITORY_GUARD_LITERALS = (
     "github.repository == '" + REPOSITORY_SLUG + "'",
     "github.event.pull_request.head.repo.full_name == '" + REPOSITORY_SLUG + "'",
 )
+# These are the exact local Git metadata filenames, negative environment
+# fixtures and recorded source-classification wording. None names the product.
+_MAIN_PIN = LEGACY + "-approved-main"
+_TRIAL_PIN = LEGACY + "-development-trial"
+_NEGATIVE_ENV = LEGACY.upper() + "_APPROVED_MAIN"
+_SOURCE_STATEMENT = "no " + LEGACY.upper() + " telemetry"
+
 ALLOWED_NON_PRODUCT_LITERALS = {
+    ".gitattributes": (_SOURCE_STATEMENT,),
+    "example-data/PROVENANCE.md": (_SOURCE_STATEMENT,),
+    "example-data/README.md": (_SOURCE_STATEMENT,),
+    "docs/specs/digital_twin_what_if_v1_evaluation.md": (_SOURCE_STATEMENT,),
+    "docs/release_approval.md": (_MAIN_PIN, _TRIAL_PIN),
+    "catalog/federation/software_update.py": (_MAIN_PIN, _TRIAL_PIN),
+    "catalog/federation/tests/test_software_update.py": (_MAIN_PIN,),
+    "catalog/flask_app/tests/test_host_main_approval.py": (_MAIN_PIN, _NEGATIVE_ENV, REPOSITORY_SLUG),
+    "catalog/flask_app/tests/test_termux_federation_update_agent.py": (_MAIN_PIN, _NEGATIVE_ENV),
+    "catalog/flask_app/tests/test_windows_migration_script.py": (_MAIN_PIN, _NEGATIVE_ENV),
+    "catalog/mtconnect_recorder/tests/test_native_recorder_branch_trial.py": (_MAIN_PIN, _TRIAL_PIN),
+    "catalog/mtconnect_recorder/tests/test_native_recorder_update_agent.py": (_MAIN_PIN,),
+    "catalog/mtconnect_recorder/tests/test_recorder_federation_update.py": (_MAIN_PIN,),
+    "scripts/posix/fcp_update_engine.py": (_MAIN_PIN,),
+    "scripts/windows/fcp_update_engine.ps1": (_MAIN_PIN,),
+    "scripts/windows/migrate_existing_fcp.ps1": (_MAIN_PIN,),
+    "scripts/windows/tests/host_main_approval.ps1": (_MAIN_PIN, _NEGATIVE_ENV, REPOSITORY_SLUG),
+    "termux/fcp-phone-update-agent.sh": (_MAIN_PIN,),
     ".github/workflows/cfi3-device-inspection-composition.yml": (
         _TRUSTED_REPOSITORY_GUARD_LITERALS
     ),

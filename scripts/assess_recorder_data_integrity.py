@@ -5,7 +5,7 @@ Run this locally, read-only, on a recorder data directory (the folder that conta
 the paths it wrote. It never prints or copies observation values, names of programs,
 messages or any other content; the reports hold counts, proportions and durations.
 
-    python scripts/assess_recorder_data_integrity.py --data-dir D:/msh/data --out C:/research/assessment \
+    python scripts/assess_recorder_data_integrity.py --data-dir D:/example/data --out C:/research/assessment \
         --channels Fovr Srpm Sload
 
 What it measures, per source and Agent instance:
