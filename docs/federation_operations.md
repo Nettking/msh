@@ -261,6 +261,8 @@ Remote members cannot inject an arbitrary MTConnect URL/credential or unrestrict
 
 ## Check for software updates
 
+Each host requires [local release approval](release_approval.md) for the exact current main tip. Branch trials are disabled by default and reserved for isolated development checkouts.
+
 Open **Federation** on the **current operational leader** and choose **Check for updates**.
 
 Other members can see resulting state but do not receive current-leader update controls.

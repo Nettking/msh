@@ -256,6 +256,8 @@ Do not manually delete only part of Federation or human-auth state. Partial dele
 
 ## Federation-wide software updates
 
+Each host requires [local release approval](release_approval.md) for the exact current main tip. Branch trials are disabled by default and reserved for isolated development checkouts.
+
 The **current operational leader** can run **Check for updates** and then explicitly choose **Update all devices**.
 
 The normal update path is manual. Each normal FCP installation's host update agent independently validates the exact approved commit, clean working tree, approved repository/branch, and fast-forward relationship before changing source or Docker runtime.

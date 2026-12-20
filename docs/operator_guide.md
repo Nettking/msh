@@ -93,6 +93,8 @@ The current leader can explicitly request/create the durable review record, appr
 
 #### Software updates
 
+Each host requires [local release approval](release_approval.md) for the exact current main tip. Branch trials are disabled by default and reserved for isolated development checkouts.
+
 Only the current Federation leader receives **Check for updates** and **Update all devices** controls.
 
 Use them in this order:

@@ -55,6 +55,8 @@ jobs:
           catalog/flask_app/tests/test_federation_update_runtime.py
           catalog/flask_app/tests/test_federation_update_orchestration.py
           catalog/flask_app/tests/test_federation_update_host_agents.py
+          catalog/flask_app/tests/test_host_main_approval.py
+          catalog/flask_app/tests/test_termux_phone_script.py
           catalog/flask_app/tests/test_termux_federation_update_agent.py
           catalog/flask_app/tests/test_windows_migration_script.py
           catalog/flask_app/tests/test_windows_relay_volume_selector.py
@@ -78,6 +80,8 @@ jobs:
           catalog/flask_app/tests/test_federation_update_runtime.py
           catalog/flask_app/tests/test_federation_update_orchestration.py
           catalog/flask_app/tests/test_federation_update_host_agents.py
+          catalog/flask_app/tests/test_host_main_approval.py
+          catalog/flask_app/tests/test_termux_phone_script.py
           catalog/flask_app/tests/test_termux_federation_update_agent.py
           catalog/flask_app/tests/test_windows_migration_script.py
           catalog/flask_app/tests/test_windows_relay_volume_selector.py
@@ -112,6 +116,8 @@ jobs:
           catalog/flask_app/tests/test_federation_update_runtime.py
           catalog/flask_app/tests/test_federation_update_orchestration.py
           catalog/flask_app/tests/test_federation_update_host_agents.py
+          catalog/flask_app/tests/test_host_main_approval.py
+          catalog/flask_app/tests/test_termux_phone_script.py
           catalog/flask_app/tests/test_termux_federation_update_agent.py
           catalog/flask_app/tests/test_windows_migration_script.py
           catalog/flask_app/tests/test_windows_relay_volume_selector.py
