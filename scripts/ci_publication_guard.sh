@@ -1,13 +1,23 @@
 #!/usr/bin/env bash
 # Admission check before dependencies, subprocesses or containers. No service changes.
 set -euo pipefail
-for path in data results test-evidence .kiro docs/implementation/digital_twin_from_recorder_data.md; do
-  if [[ -e "$path" || -L "$path" ]]; then echo 'Unexpected non-software path in CI checkout' >&2; exit 1; fi
+# A reused worktree can retain empty directories created by synthetic tests.
+# Refuse any payload, special file or symlink. Never open or print its contents.
+for path in data results test-evidence .kiro; do
+  if [[ -L "$path" || ( -e "$path" && ! -d "$path" ) ]]; then
+    echo 'Unexpected non-directory in excluded CI locations' >&2
+    exit 1
+  fi
+  if [[ -d "$path" ]]; then
+    entry=$(find "$path" ! -type d -print -quit)
+    if [[ -n "$entry" ]]; then echo 'Excluded CI directory contains entries' >&2; exit 1; fi
+  fi
 done
-if [[ -n "$(find example-data -type f ! -name '*.md' -print -quit)" ]]; then
-  echo 'Unexpected example payload in CI checkout' >&2
-  exit 1
-fi
+note=docs/implementation/digital_twin_from_recorder_data.md
+if [[ -e "$note" || -L "$note" ]]; then echo 'Excluded note in CI checkout' >&2; exit 1; fi
+if [[ ! -d example-data || -L example-data ]]; then exit 1; fi
+entry=$(find example-data ! -type d ! \( -type f -name '*.md' \) -print -quit)
+if [[ -n "$entry" ]]; then echo 'Unexpected example payload in CI checkout' >&2; exit 1; fi
 
 # Require the 2 GiB reserve on each OS. Physical hosts need 2 GiB extra.
 # A WSL guest shares host RAM and can have a smaller VM ceiling. Require
