@@ -12,6 +12,7 @@ from catalog.federation.incremental_recorder_publication import (
     IncrementalRecorderArchiveReconciler,
 )
 from catalog.federation.outbox import OutboxState
+from catalog.federation.recorder_publication import LOCAL_INTEGRITY_ERROR
 from catalog.federation.tests.test_recorder_publication import (
     SAMPLE_XML,
     RecordingClient,
@@ -644,8 +645,12 @@ def test_malformed_initialized_marker_fails_closed_without_rescanning(
         raise AssertionError("malformed marker triggered an archive scan")
 
     monkeypatch.setattr(store, "scan_raw_batches", refuse_lifetime_scan)
-    with pytest.raises(MtconnectProtocolError, match="state|identity"):
-        reconciler.reconcile()
+    # R1: the malformed marker fences this source (fail closed, no archive scan) instead
+    # of ending reconciliation for every source.
+    result = reconciler.reconcile()
+    assert result.enqueued == 0
+    (fenced,) = result.quarantine.sources
+    assert (fenced.source_name, fenced.error_code) == ("Mazak", LOCAL_INTEGRITY_ERROR)
 
 
 def test_recreated_archive_root_invalidates_initialized_marker(tmp_path):

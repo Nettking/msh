@@ -128,6 +128,19 @@ def _utc_text(value: Any, field: str) -> str:
     return value
 
 
+def is_storage_timestamp(value: Any) -> bool:
+    """True when ``value`` passes this contract's timestamp check (E3).
+
+    The recorder publisher uses it to publish an unreadable Agent timestamp as missing
+    instead of sending a batch that storage rejects on every retry.
+    """
+    try:
+        _utc_text(value, "timestamp")
+    except FederationValidationError:
+        return False
+    return True
+
+
 def _canonical_bytes(value: Any, field: str) -> bytes:
     try:
         return json.dumps(
@@ -500,6 +513,7 @@ __all__ = [
     "RECORDER_DATASET_SCHEMA_VERSION",
     "RECORDER_OBSERVATION_SCHEMA",
     "ValidatedRecorderPayload",
+    "is_storage_timestamp",
     "recorder_source_slug",
     "validate_recorder_payload",
 ]
