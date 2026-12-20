@@ -517,8 +517,10 @@ def test_invalid_xml_is_rejected_and_recorded(recorder_archive, projection):
     recorder_archive.raw_payload_path(manifest).write_bytes(gzip.compress(broken))
     from hashlib import sha256
 
+    # A manifest consistent with the replaced bytes: its decoded-text digest (E7)
+    # would otherwise reject the batch as unreadable before XML parsing.
     recorder_archive.rewrite_manifest(
-        manifest, raw_sha256=sha256(broken).hexdigest()
+        manifest, raw_sha256=sha256(broken).hexdigest(), decoded_sha256=None
     )
 
     report = _project(projection)

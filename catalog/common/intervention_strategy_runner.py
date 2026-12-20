@@ -6,13 +6,15 @@ truth labels; review fields are intentionally present but empty by default.
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
 import hashlib
 import json
 import warnings
+from pathlib import Path
+from typing import Any
 
 import pandas as pd
+
+from catalog.common.timestamps import coerce_timestamp_column, parse_timestamp_series
 
 DEFAULT_LABELS_PATH = Path(__file__).with_name("intervention_labels.yaml")
 DEFAULT_STRATEGIES_PATH = Path(__file__).with_name("intervention_strategies.yaml")
@@ -261,7 +263,7 @@ def _event_rows(
         return _empty_candidates()
 
     selected = df.loc[mask].copy()
-    timestamps = pd.to_datetime(selected[time_col], errors="coerce")
+    timestamps = parse_timestamp_series(selected[time_col], context="intervention strategy events")
     machine_ids = _machine_series(selected, machine_col)
     window_seconds = float(strategy["window_seconds"])
     starts = _window_start(timestamps, previous_timestamps.loc[mask], window_seconds)
@@ -409,8 +411,8 @@ def run_strategy_definitions(
     if df.empty or time_col not in df.columns:
         return _empty_candidates()
     working = df.copy()
-    working[time_col] = pd.to_datetime(working[time_col], errors="coerce")
-    working = working[working[time_col].notna()].sort_values([machine_col, time_col] if machine_col in working.columns else [time_col])
+    working = coerce_timestamp_column(working, time_col, context="intervention strategies")
+    working = working.sort_values([machine_col, time_col] if machine_col in working.columns else [time_col])
     if working.empty:
         return _empty_candidates()
 

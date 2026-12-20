@@ -162,6 +162,8 @@ The Tailscale wrapper adds `--require-federation` and `--require-data-sharing` i
 
 ## Federation software updates
 
+Each host requires [local release approval](release_approval.md) for the exact current main tip. Branch trials are disabled by default and reserved for isolated development checkouts.
+
 A recorder started with `start-tailscale-recorder.cmd` runs under a native
 supervisor and participates in **Check for updates -> Update all devices** like
 any other Federation member. There is no separate updater to start and no

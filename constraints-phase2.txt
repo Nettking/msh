@@ -1,7 +1,7 @@
 # Reproducibility constraints for the Phase 2 federation subsystem.
 # Keep requirements.txt broad enough for normal development while CI and
 # security-sensitive deployments use these reviewed versions.
-cryptography==43.0.3
-websockets==15.0.1
-psycopg==3.2.9
-psycopg-binary==3.2.9
+cryptography==51.0.1
+websockets==17.4
+psycopg==3.3.10
+psycopg-binary==3.3.10

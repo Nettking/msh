@@ -15,12 +15,13 @@ from typing import Any
 
 import pandas as pd
 
+from catalog.common.timestamps import parse_timestamp_series
+
 SCRIPT_ROOT = Path(__file__).resolve().parents[2]
 if str(SCRIPT_ROOT) not in sys.path:
     sys.path.insert(0, str(SCRIPT_ROOT))
 
 from catalog.common.data_loading import iter_records_with_parsed_timestamps
-
 
 DEFAULT_DATA_DIR = Path("data")
 DEFAULT_OUTPUT_NAME = "tool_wear_candidates.csv"
@@ -128,7 +129,7 @@ def _load_signal_frame(data_dir: Path, source_filter: str) -> pd.DataFrame:
     if not rows:
         return pd.DataFrame()
     frame = pd.DataFrame(rows)
-    frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
+    frame["timestamp"] = parse_timestamp_series(frame["timestamp"], context="tool wear indicator").array
     frame = frame.dropna(subset=["timestamp", "value"])
     return frame.sort_values(["source", "machine_id", "point_id", "channel", "timestamp"]).reset_index(drop=True)
 

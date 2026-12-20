@@ -1,5 +1,7 @@
 # Federation software-version branch trials
 
+**Development only.** The local [host approval policy](../../../release_approval.md) takes precedence. A trial requires an isolated checkout and an exact locally approved development tip. Production hosts must leave trials disabled.
+
 | Metadata | Value |
 | --- | --- |
 | Status | Active |

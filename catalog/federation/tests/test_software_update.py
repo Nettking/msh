@@ -47,9 +47,11 @@ def test_apply_rejects_non_object_id_without_running_git() -> None:
     assert runner.commands == []
 
 
-def test_source_update_result_does_not_claim_running_installation_success() -> None:
-    adapter = GitUpdateAdapter(Path("/repo"))
+def test_source_update_result_does_not_claim_running_installation_success(tmp_path: Path) -> None:
+    adapter = GitUpdateAdapter(tmp_path)
     target = "2" * 40
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "msh-approved-main").write_bytes(target.encode())
     adapter.inspect = lambda **_kwargs: UpdateInspection(
         "update_available", "1" * 40, target
     )

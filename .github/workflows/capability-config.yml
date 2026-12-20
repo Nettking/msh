@@ -53,6 +53,20 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/data/
+            !/results/
+            !/example-data/
+            /example-data/*.md
+            !/test-evidence/
+            !/.kiro/
+            !/docs/implementation/digital_twin_from_recorder_data.md
+      - name: Check publication workspace and memory reserve
+        shell: bash
+        run: bash scripts/ci_publication_guard.sh
 
       - uses: ./.github/actions/self-hosted-python
         with:
@@ -116,7 +130,7 @@ jobs:
           --ignore I001,RUF022,B008,C408,PLC0206,UP035
 
       - name: Validate Compose configuration
-        run: docker compose config
+        run: docker compose config --quiet
 
       - name: Diff hygiene
         shell: bash

@@ -23,6 +23,7 @@ resources.
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import shutil
@@ -30,7 +31,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from enum import IntEnum
 from pathlib import Path
 
@@ -54,6 +55,17 @@ DEFAULT_WARNING_FREE_BYTES = 16 * GIBIBYTE
 DEFAULT_CRITICAL_FREE_INODES = 128
 DEFAULT_PRESSURE_FREE_INODES = 512
 DEFAULT_WARNING_FREE_INODES = 4096
+
+#: M6: hosts may move the byte thresholds with these variables (GiB, decimals
+#: allowed). Protection cannot be switched off: CRITICAL stays at least
+#: MIN_CRITICAL_FREE_BYTES and the order CRITICAL <= PRESSURE <= WARNING holds.
+FREE_SPACE_ENVIRONMENT = {
+    "critical_free_bytes": "FCP_FREE_SPACE_CRITICAL_GIB",
+    "pressure_free_bytes": "FCP_FREE_SPACE_PRESSURE_GIB",
+    "warning_free_bytes": "FCP_FREE_SPACE_WARNING_GIB",
+}
+MIN_CRITICAL_FREE_BYTES = 1 * GIBIBYTE
+LOGGER = logging.getLogger(__name__)
 
 DEFAULT_MAX_MEASUREMENT_AGE_SECONDS = 30.0
 DEFAULT_FUTURE_MEASUREMENT_TOLERANCE_SECONDS = 5.0
@@ -91,6 +103,45 @@ class PressureThresholds:
     future_measurement_tolerance_seconds: float = (
         DEFAULT_FUTURE_MEASUREMENT_TOLERANCE_SECONDS
     )
+
+    @classmethod
+    def from_environment(cls, environ: dict[str, str] | None = None) -> PressureThresholds:
+        """Return thresholds, with byte levels taken from the environment when set (M6).
+
+        Invalid settings are logged and ignored; the defaults then apply.
+        """
+        environ = os.environ if environ is None else environ
+        overrides: dict[str, int] = {}
+        try:
+            for field_name, variable in FREE_SPACE_ENVIRONMENT.items():
+                raw = environ.get(variable)
+                if raw is None or not raw.strip():
+                    continue
+                gib = float(raw)
+                if not math.isfinite(gib):
+                    raise ValueError(f"{variable} must be finite")
+                overrides[field_name] = round(gib * GIBIBYTE)
+            if not overrides:
+                return cls()
+            candidate = cls(**overrides)
+            if candidate.critical_free_bytes < MIN_CRITICAL_FREE_BYTES:
+                raise ValueError("the critical free-space floor cannot be set below 1 GiB")
+            if not (
+                candidate.critical_free_bytes
+                <= candidate.pressure_free_bytes
+                <= candidate.warning_free_bytes
+            ):
+                raise ValueError("free-space thresholds must satisfy critical <= pressure <= warning")
+        except ValueError as exc:
+            LOGGER.error("Ignoring free-space threshold settings (%s); using the defaults.", exc)
+            return cls()
+        LOGGER.info(
+            "Free-space thresholds from the environment: critical %.1f GiB, pressure %.1f GiB, warning %.1f GiB",
+            candidate.critical_free_bytes / GIBIBYTE,
+            candidate.pressure_free_bytes / GIBIBYTE,
+            candidate.warning_free_bytes / GIBIBYTE,
+        )
+        return candidate
 
     def __post_init__(self) -> None:
         byte_values = (
@@ -311,7 +362,7 @@ def assess_measurement(
 ) -> ResourceAssessment:
     """Classify a measurement after subtracting active FCP reservations."""
 
-    policy = thresholds or PressureThresholds()
+    policy = thresholds or PressureThresholds.from_environment()
     if not _valid_capacity(reserved_bytes) or not _valid_capacity(reserved_inodes):
         raise ValueError("resource reservations must be non-negative integers")
     current = now or datetime.now(UTC)
@@ -397,7 +448,7 @@ class ProcessResourceAdmission:
         measurer: Callable[[Path | str], FilesystemMeasurement] = measure_filesystem,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
-        self.thresholds = thresholds or PressureThresholds()
+        self.thresholds = thresholds or PressureThresholds.from_environment()
         self.measurer = measurer
         self.clock = clock or (lambda: datetime.now(UTC))
         self._lock = threading.RLock()

@@ -3,6 +3,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from catalog.common.timestamps import coerce_timestamp_column, parse_timestamp_series
+
 
 def _is_date_only(value: str) -> bool:
     return len(value) == 10 and value[4:5] == "-" and value[7:8] == "-"
@@ -18,7 +20,7 @@ def _windowed_frame(
     if "timestamp" not in df.columns:
         return df.copy(), None
     rows = df.copy()
-    ts = pd.to_datetime(rows["timestamp"], errors="coerce", utc=True)
+    ts = parse_timestamp_series(rows["timestamp"], context="chart window")
     valid_ts = ts.dropna()
     if valid_ts.empty:
         return rows, ts
@@ -59,8 +61,8 @@ def _windowed_frame(
 def _aggregate_time_frame(rows: pd.DataFrame, *, aggregation: str) -> tuple[pd.DataFrame, pd.Series | None]:
     if "timestamp" not in rows.columns:
         return rows, None
-    ts = pd.to_datetime(rows["timestamp"], errors="coerce", utc=True)
-    rows = rows.assign(_timestamp=ts).dropna(subset=["_timestamp"])
+    ts = parse_timestamp_series(rows["timestamp"], context="chart aggregation")
+    rows = rows.assign(_timestamp=ts.array).dropna(subset=["_timestamp"])
     if rows.empty:
         return rows, rows.get("_timestamp")
 
@@ -121,9 +123,9 @@ def line_or_scatter_data(
         agg_payload = {col: "mean" for col in y_cols if col in grouping.columns}
         if agg_payload:
             rows = grouping.groupby("_bucket", as_index=False).agg(agg_payload).rename(columns={"_bucket": "timestamp"})
-            ts = pd.to_datetime(rows["timestamp"], errors="coerce", utc=True)
+            ts = parse_timestamp_series(rows["timestamp"], context="chart buckets")
         else:
-            ts = pd.to_datetime(rows["timestamp"], errors="coerce", utc=True) if "timestamp" in rows.columns else None
+            ts = parse_timestamp_series(rows["timestamp"], context="chart rows") if "timestamp" in rows.columns else None
 
     if mode == "scatter":
         if ts is not None and ts.notna().any():
@@ -169,8 +171,7 @@ def machine_day_trend(df: pd.DataFrame) -> dict:
     if "machine_id" not in df.columns or "timestamp" not in df.columns:
         return {"labels": [], "series": []}
     tdf = df.copy()
-    tdf["timestamp"] = pd.to_datetime(tdf["timestamp"], errors="coerce")
-    tdf = tdf.dropna(subset=["timestamp"])
+    tdf = coerce_timestamp_column(tdf, "timestamp", context="machine/day trend")
     if tdf.empty:
         return {"labels": [], "series": []}
     tdf["day"] = tdf["timestamp"].dt.date.astype(str)

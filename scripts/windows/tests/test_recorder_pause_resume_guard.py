@@ -400,22 +400,34 @@ def test_termination_script_recovers_and_cancels_a_late_descendant(
     operation_id = config["operation_id"]
     child_pid_path = tmp_path / "copy-child.pid"
     late_child_signal_path = tmp_path / "start-copy-child"
+    # The Windows venv launcher adds a parent process. Use the interpreter
+    # directly so the bound PID is the parent that spawns the late child.
+    interpreter = getattr(sys, "_base_executable", None) or sys.executable
+    done_path = tmp_path / "end-disposable-child"
+    child_code = (
+        "import os,sys,time; deadline=time.monotonic()+60\n"
+        "while time.monotonic()<deadline and not os.path.exists(sys.argv[1]): time.sleep(0.1)"
+    )
+    original_run = guard.subprocess.run
     process = subprocess.Popen(
         [
-            sys.executable,
+            interpreter,
             "-c",
             (
                 "import os,subprocess,sys,time; signal_path=sys.argv[1]; pid_path=sys.argv[2];\n"
                 "while not os.path.exists(signal_path): time.sleep(0.02)\n"
-                "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'],creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_BREAKAWAY_FROM_JOB);\n"
+                "child=subprocess.Popen([sys.executable,'-c',sys.argv[3],sys.argv[4]],"
+                "creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_BREAKAWAY_FROM_JOB);\n"
                 "open(pid_path,'w').write(str(child.pid)); time.sleep(60)"
             ),
             str(late_child_signal_path),
             str(child_pid_path),
+            child_code,
+            str(done_path),
             "--operation",
             operation_id,
         ],
-            creationflags=root_creationflags,
+        creationflags=root_creationflags,
     )
     try:
         metadata_script = (
@@ -618,18 +630,9 @@ def test_termination_script_recovers_and_cancels_a_late_descendant(
         if process.poll() is None:
             process.terminate()
             process.wait(timeout=5)
-        if child_pid_path.exists():
-            try:
-                child_pid = int(child_pid_path.read_text(encoding="utf-8"))
-                subprocess.run(
-                    ["taskkill.exe", "/PID", str(child_pid), "/T", "/F"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                    check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired, ValueError):
-                pass
+        # The failed-retry fixture may leave a child. Let that specific
+        # child exit cooperatively. Never kill a potentially reused PID.
+        done_path.touch()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="exercise PID reuse guard against a disposable process")

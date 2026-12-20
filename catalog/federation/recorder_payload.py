@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from catalog.common.time_utils import utc_designator_as_offset
+
 from .errors import FederationValidationError
 from .storage_protocol import BatchIngestRequest
 
@@ -111,8 +113,10 @@ def _sha256(value: Any, field: str) -> str:
 
 def _utc_text(value: Any, field: str) -> str:
     value = _required_text(value, field)
+    # RFC 3339 section 5.6 allows a lower-case "t" and "z" (N4). fromisoformat accepts
+    # the "t"; the shared rule reads a final lower-case "z" exactly as an upper-case "Z".
     try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(utc_designator_as_offset(value))
     except ValueError as exc:
         raise _validation(
             "invalid-telemetry-timestamp",
@@ -126,6 +130,19 @@ def _utc_text(value: Any, field: str) -> str:
             "must include a timezone",
         )
     return value
+
+
+def is_storage_timestamp(value: Any) -> bool:
+    """True when ``value`` passes this contract's timestamp check (E3).
+
+    The recorder publisher uses it to publish an unreadable Agent timestamp as missing
+    instead of sending a batch that storage rejects on every retry.
+    """
+    try:
+        _utc_text(value, "timestamp")
+    except FederationValidationError:
+        return False
+    return True
 
 
 def _canonical_bytes(value: Any, field: str) -> bytes:
@@ -230,7 +247,12 @@ def _validate_observation(
     sequence = _non_negative_integer(value.get("sequence"), f"{field}.sequence")
     _required_text(value.get("source_record_id"), f"{field}.source_record_id")
     _required_text(value.get("machine_id"), f"{field}.machine_id")
-    _utc_text(value.get("timestamp"), f"{field}.timestamp")
+    if value.get("timestamp") is None and value.get("timestamp_missing") is True:
+        # L1: the Agent sent no timestamp. The recorder flags the observation instead
+        # of inventing one from received_at; the record itself is still valid.
+        pass
+    else:
+        _utc_text(value.get("timestamp"), f"{field}.timestamp")
     _utc_text(value.get("received_at"), f"{field}.received_at")
     category = _required_text(value.get("category"), f"{field}.category")
     if category not in {"SAMPLE", "EVENT", "CONDITION"}:
@@ -495,6 +517,7 @@ __all__ = [
     "RECORDER_DATASET_SCHEMA_VERSION",
     "RECORDER_OBSERVATION_SCHEMA",
     "ValidatedRecorderPayload",
+    "is_storage_timestamp",
     "recorder_source_slug",
     "validate_recorder_payload",
 ]

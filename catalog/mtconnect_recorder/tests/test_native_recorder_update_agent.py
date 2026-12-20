@@ -107,6 +107,8 @@ class Fixture:
             "rev-parse", "--verify", "HEAD^{commit}", cwd=self.upstream
         )
 
+        self.pin = self.root / ".git" / "msh-approved-main"
+        self.pin.write_bytes(self.target.encode("ascii") + b"\n")
         self.paths = NativeRecorderUpdatePaths(self.data)
         self.paths.directory.mkdir(parents=True, exist_ok=True)
         self.paths.status_file.parent.mkdir(parents=True, exist_ok=True)
@@ -410,6 +412,7 @@ def test_a_dependency_change_is_refused_before_capture_stops(
     restart. A changed dependency input is refused while capture is healthy."""
 
     dependency_target = fixture.publish_dependency_change()
+    fixture.pin.write_bytes(dependency_target.encode("ascii"))
     fixture.write_status()
     fixture.write_pending("req-deps", dependency_target)
     _queue(fixture, "apply", "req-deps", dependency_target)
@@ -1076,3 +1079,94 @@ def test_a_pending_record_written_moments_later_still_activates(
     assert intent is not None
     assert intent["request_id"] == "req-late"
     assert _result(fixture, "req-late") is None
+
+
+@pytest.mark.parametrize("kind", ["missing", "wrong", "extra", "space", "upper", "link", "directory"])
+def test_h2_unapproved_target_cannot_request_capture_stop(
+    fixture: Fixture, alive: set[int], kind: str
+) -> None:
+    fixture.write_status()
+    fixture.pin.unlink()
+    if kind == "link":
+        other = fixture.data / "untrusted"
+        other.write_bytes(fixture.target.encode())
+        try:
+            fixture.pin.symlink_to(other)
+        except OSError:
+            pytest.skip("directory lacks symlink support")
+    elif kind == "directory":
+        fixture.pin.mkdir()
+    elif kind != "missing":
+        value = {"wrong": fixture.current, "space": " " + fixture.target,
+                 "upper": fixture.target.upper(), "extra": fixture.target + "\n\n"}[kind]
+        fixture.pin.write_bytes(value.encode())
+    outcome = fixture.agent().handle_check("req-preview", fixture.target)
+    assert outcome["code"] == "release_not_approved"
+    assert _refusal(fixture)["code"] == "release_not_approved"
+    assert not fixture.paths.activation_file.exists()
+    assert fixture.head() == fixture.current
+
+
+def test_h2_pinned_intermediate_and_same_commit_activation_are_refused(
+    fixture: Fixture, alive: set[int]
+) -> None:
+    fixture.publish_dependency_change()  # HEAD advances past the unchanged local pin
+    assert fixture.agent().adapter.apply(fixture.target).code == "target_unavailable"
+    fixture.pin.write_bytes(fixture.current.encode())
+    assert fixture.agent().adapter.apply(fixture.current).code == "target_unavailable"
+    assert fixture.head() == fixture.current
+
+
+def test_h2_withdrawal_after_stop_prevents_fast_forward(fixture: Fixture, alive: set[int]) -> None:
+    _activate(fixture)
+    alive.discard(RECORDER_PID)
+    fixture.pin.unlink()
+    plan = fixture.agent().finalize_after_exit()
+    assert not plan["relaunch"]
+    assert fixture.head() == fixture.current
+
+
+def test_h2_target_drift_during_activation(fixture: Fixture, alive: set[int]) -> None:
+    _activate(fixture)
+    alive.discard(RECORDER_PID)
+    fixture.publish_dependency_change()
+    assert not fixture.agent().finalize_after_exit()["relaunch"]
+    assert fixture.head() == fixture.current
+
+
+def test_h2_journal_cannot_reauthorize_revoked_commit(fixture: Fixture, alive: set[int]) -> None:
+    agent = _reach_source_updated(fixture, alive)
+    assert fixture.head() == fixture.target
+    fixture.pin.unlink()
+    assert not agent.finalize_after_exit()["relaunch"]
+
+
+def test_h2_crlf_pin_and_explicit_main_ref(fixture: Fixture, alive: set[int]) -> None:
+    fixture.pin.write_bytes(fixture.target.encode() + b"\r\n")
+    _git("tag", "main", fixture.current, cwd=fixture.remote)
+    assert fixture.agent().adapter.apply(fixture.target).state == "source_updated_restart_required"
+    assert fixture.head() == fixture.target
+
+
+def test_h2_final_handoff_refuses_revoked_release(fixture: Fixture, alive: set[int]) -> None:
+    agent = _reach_source_updated(fixture, alive)
+    fixture.pin.unlink()
+    assert not agent.mark_relaunched(REPLACEMENT_NONCE)
+    assert agent.journal.active()["stage"] == STAGE_SOURCE_UPDATED
+
+
+def test_h2_completed_update_retry_only_restarts_identical_install(
+    fixture: Fixture, alive: set[int]
+) -> None:
+    agent = _reach_source_updated(fixture, alive)
+    assert agent.mark_relaunched(REPLACEMENT_NONCE)
+    alive.add(REPLACEMENT_PID)
+    fixture.write_status(pid=REPLACEMENT_PID, nonce=REPLACEMENT_NONCE, commit=fixture.target)
+    assert agent.resume()
+    assert agent.journal.active() is None
+    alive.discard(REPLACEMENT_PID)
+    fixture.pin.unlink()
+    assert agent.same_installed_retry(REPLACEMENT_NONCE)
+    assert not agent.same_installed_retry("f" * 32)
+    (fixture.root / "start_recorder.py").write_text("local changes\n")
+    assert not agent.same_installed_retry(REPLACEMENT_NONCE)

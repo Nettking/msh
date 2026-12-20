@@ -60,6 +60,7 @@ _SNAPSHOT_RESERVED_KEYS = frozenset(
         "agent_instance_id",
         "sequence",
         "timestamp",
+        "timestamp_missing",
         "received_at",
         "changed_data_item_id",
         "changed_name",
@@ -149,6 +150,12 @@ def _fsync_directory(path: Path) -> None:
 
 
 def _signal_key(record: Mapping[str, Any]) -> str:
+    provided = record.get("signal_key")
+    if isinstance(provided, str) and provided:
+        # M3: the recorder already disambiguated and escaped this key; keep its
+        # column name so both wide views use the same identity.
+        key = _required_text(provided, "observation.signal_identity", maximum=256)
+        return f"{_SIGNAL_ESCAPE_PREFIX}{key}" if key in _SNAPSHOT_RESERVED_KEYS else key
     raw = record.get("name") or record.get("data_item_id") or record.get(
         "observation_type"
     )
@@ -831,6 +838,8 @@ class FederatedTelemetryMirror:
             "sequence": observation["sequence"],
             "timestamp": observation["timestamp"],
             "received_at": observation["received_at"],
+            # L1: the Agent sent no timestamp; received_at is not a substitute.
+            **({"timestamp_missing": True} if observation["timestamp"] is None else {}),
             "changed_data_item_id": observation.get("data_item_id"),
             "changed_name": observation.get("name"),
             "changed_category": observation.get("category"),
@@ -868,6 +877,7 @@ class FederatedTelemetryMirror:
             )
             temporary_path = Path(temporary_name)
             states: dict[str, dict[str, Any]] = {}
+            previous_sequence: int | None = None
             output_hash = hashlib.sha256()
             output_size = 0
             row_count = 0
@@ -875,6 +885,14 @@ class FederatedTelemetryMirror:
                 with os.fdopen(descriptor, "wb") as handle:
                     for row in rows:
                         observation = json.loads(row["observation_json"])
+                        sequence = int(observation["sequence"])
+                        if previous_sequence is not None and sequence > previous_sequence + 1:
+                            # H3: the recorder archives every sequence of a batch and
+                            # batches are contiguous unless it recorded a gap, so a jump
+                            # here is a discontinuity. Like the recorder's own wide view,
+                            # start from empty state rather than carry values across it.
+                            states.clear()
+                        previous_sequence = sequence
                         machine_id = str(observation["machine_id"])
                         state = states.setdefault(machine_id, {})
                         key = _signal_key(observation)

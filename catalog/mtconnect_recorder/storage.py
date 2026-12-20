@@ -10,6 +10,13 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from .archive_identity import (
+    RawArchiveDecodeError,
+    RawArchiveDigestMismatch,
+    archive_digest,
+    archive_payload,
+    decoded_text_digest,
+)
 from .model import (
     RAW_BATCH_ISSUE_MALFORMED,
     RAW_BATCH_ISSUE_RAW_MISSING,
@@ -26,6 +33,8 @@ from .model import (
     _write_bytes_atomic,
     _write_json_atomic,
     _write_text_atomic,
+    json_safe,
+    signal_key,
 )
 from .parsing import parse_probe
 from .schema_compat import (
@@ -35,6 +44,7 @@ from .schema_compat import (
     SUPPORTED_RAW_BATCH_MANIFEST_SCHEMAS,
     classify_raw_batch_manifest_schema,
 )
+from .xml_text import ReceivedXml
 
 _STORAGE_DAY_PATTERN = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 _EVENT_TYPE_PATTERN = re.compile(r"\A[a-z0-9_]{1,64}\Z")
@@ -44,23 +54,30 @@ _RECORDER_EVENT_SCHEMA = "fcp.mtconnect.recorder_event.v2"
 def _observation_storage_day(batch: ParsedBatch) -> str:
     """Return one validated calendar-day path component for ``batch``."""
 
-    timestamp = batch.observations[0].get("timestamp") or _utc_now()
-    if not isinstance(timestamp, str):
-        raise MtconnectProtocolError(
-            "MTConnect observation timestamp must be ISO-8601 text."
-        )
-    text = timestamp.strip()
-    day = text[:10]
+    # A missing Agent timestamp (L1) falls back to the batch's receive time, which is
+    # the same for every call on one batch, never to the current clock.
+    # L2: a malformed first timestamp falls back the same way, so one bad timestamp
+    # can no longer fail the batch and stall the source; the observation keeps it.
+    first = batch.observations[0]
+    for candidate in (first.get("timestamp"), first.get("received_at"), _utc_now()):
+        day = _calendar_day(candidate)
+        if day is not None:
+            return day
+    raise MtconnectProtocolError(  # pragma: no cover - _utc_now() always has a date
+        "MTConnect batch has no valid ISO-8601 calendar date."
+    )
+
+
+def _calendar_day(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    day = value.strip()[:10]
+    if not _STORAGE_DAY_PATTERN.fullmatch(day):
+        return None
     try:
-        if not _STORAGE_DAY_PATTERN.fullmatch(day):
-            raise ValueError("timestamp date is not YYYY-MM-DD")
-        parsed_day = date.fromisoformat(day)
-    except ValueError as exc:
-        raise MtconnectProtocolError(
-            "MTConnect observation timestamp must begin with a valid "
-            "ISO-8601 calendar date."
-        ) from exc
-    return parsed_day.isoformat()
+        return date.fromisoformat(day).isoformat()
+    except ValueError:
+        return None
 
 
 def _confined_storage_path(root: Path, *components: str) -> Path:
@@ -130,8 +147,10 @@ class DurableRecorderStore:
         if first is None or last is None:
             raise ValueError("Observation batch does not contain sequence numbers.")
 
-        raw_bytes = xml_text.encode("utf-8")
-        raw_digest = sha256(raw_bytes).hexdigest()
+        archive = archive_payload(xml_text)  # M1: the one identity of this batch
+        raw_bytes = archive.raw_bytes
+        raw_encoding = archive.encoding
+        raw_digest = archive.sha256
         day = _observation_storage_day(batch)
         source_slug = _slug(source_name)
         instance = str(batch.header.instance_id)
@@ -160,7 +179,13 @@ class DurableRecorderStore:
             "received_at": batch.observations[0].get("received_at"),
             "raw_sha256": raw_digest,
             "raw_file": str(raw_path),
+            "raw_encoding": raw_encoding,
+            # E7: replay must reproduce this text; a changed raw_encoding or
+            # raw_decode_errors no longer replays silently as different text.
+            "decoded_sha256": decoded_text_digest(xml_text),
         }
+        if archive.decode_errors != "strict":
+            raw_manifest["raw_decode_errors"] = archive.decode_errors  # D1
         _write_json_atomic(manifest_path, raw_manifest)
         received_at = raw_manifest["received_at"]
         return RawBatchRef(
@@ -222,7 +247,7 @@ class DurableRecorderStore:
             f"{base_name}.ndjson",
         )
         text = "".join(
-            json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+            json.dumps(json_safe(record), ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
             for record in batch.observations
         )
         _write_text_atomic(path, text)
@@ -230,12 +255,9 @@ class DurableRecorderStore:
 
     @staticmethod
     def _signal_key(record: Mapping[str, Any]) -> str:
-        return str(
-            record.get("name")
-            or record.get("data_item_id")
-            or record.get("observation_type")
-            or "unknown"
-        )
+        # M3: the parser assigns a collision-free key; records parsed before M3 get
+        # the same rules without probe-based disambiguation.
+        return str(record.get("signal_key") or signal_key(record))
 
     @staticmethod
     def _signal_value(record: Mapping[str, Any]) -> Any:
@@ -297,6 +319,8 @@ class DurableRecorderStore:
                     "sequence": record.get("sequence"),
                     "timestamp": record.get("timestamp"),
                     "received_at": record.get("received_at"),
+                    # L1: the Agent sent no timestamp; received_at is not a substitute.
+                    **({"timestamp_missing": True} if record.get("timestamp") is None else {}),
                     "changed_data_item_id": record.get("data_item_id"),
                     "changed_name": record.get("name"),
                     "changed_category": record.get("category"),
@@ -304,7 +328,7 @@ class DurableRecorderStore:
                 }
             )
         normalized_text = "".join(
-            json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+            json.dumps(json_safe(record), ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
             for record in snapshots
         )
         _write_text_atomic(normalized_path, normalized_text)
@@ -525,12 +549,11 @@ class DurableRecorderStore:
     def read_raw_batch(self, ref: RawBatchRef) -> str:
         compressed = ref.raw_path.read_bytes()
         xml_bytes = gzip.decompress(compressed)
-        digest = sha256(xml_bytes).hexdigest()
-        if digest != ref.raw_sha256:
-            raise MtconnectProtocolError(
+        if archive_digest(xml_bytes) != ref.raw_sha256:
+            raise RawArchiveDigestMismatch(
                 f"Raw MTConnect batch checksum mismatch: {ref.raw_path}"
             )
-        return xml_bytes.decode("utf-8")
+        return _decode_archived_xml(xml_bytes, ref.manifest_path)
 
     def load_archived_probe(
         self,
@@ -683,3 +706,80 @@ class DurableRecorderStore:
         }
         _write_json_atomic(path, event_payload)
         return path
+
+
+def decode_archive_bytes(
+    xml_bytes: bytes,
+    encoding: str,
+    *,
+    origin: str,
+    location: Path,
+    errors: str = "strict",
+) -> ReceivedXml:
+    """Decode archived bytes as they were decoded at capture, keeping the bytes (M1, D1).
+
+    Archives decoded strictly at capture must decode strictly again, so a wrong or
+    tampered encoding is an error. Archives captured with invalid bytes replaced by
+    U+FFFD (``errors="replace"`` in the manifest) are replayed the same way.
+    """
+    try:
+        text = xml_bytes.decode(encoding, errors="strict")
+        used = "strict"
+    except UnicodeDecodeError as exc:
+        if errors != "replace":
+            raise RawArchiveDecodeError(
+                f"Raw MTConnect batch cannot be decoded as {encoding!r}: {location}"
+            ) from exc
+        text = xml_bytes.decode(encoding, errors="replace")
+        used = "replace"
+    except LookupError as exc:
+        raise RawArchiveDecodeError(
+            f"Raw MTConnect batch cannot be decoded as {encoding!r}: {location}"
+        ) from exc
+    return ReceivedXml(
+        text.lstrip("\ufeff").strip(),
+        raw_bytes=xml_bytes,
+        encoding=encoding,
+        encoding_source=origin,
+        decode_errors=used,
+    )
+
+
+def _decode_archived_xml(xml_bytes: bytes, manifest_path: Path) -> ReceivedXml:
+    """Decode an archived batch with the encoding its manifest records (M1).
+
+    The result keeps the archived bytes, so its archive identity is the manifest's
+    ``raw_sha256`` whatever its encoding. Manifests written before ``raw_encoding``
+    existed describe UTF-8 re-encodings.
+    """
+    encoding = "utf-8"
+    origin = "archive-legacy-utf-8"
+    errors = "strict"
+    expected_text: object = None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("raw_encoding"):
+            encoding = str(manifest["raw_encoding"])
+            origin = "archive-manifest"
+        if manifest.get("raw_decode_errors") == "replace":
+            errors = "replace"
+        expected_text = manifest.get("decoded_sha256")
+    except (OSError, ValueError, AttributeError):
+        pass
+    text = decode_archive_bytes(xml_bytes, encoding, origin=origin, location=manifest_path, errors=errors)
+    verify_decoded_text(text, expected_text, location=manifest_path)
+    return text
+
+
+def verify_decoded_text(text: str, expected: object, *, location: Path) -> None:
+    """Fail when archived bytes no longer decode to the text captured from them (E7).
+
+    Manifests and recovery pointers written before ``decoded_sha256`` existed carry no
+    digest and are accepted as before.
+    """
+    if expected is None:
+        return
+    if decoded_text_digest(text) != expected:
+        raise RawArchiveDecodeError(
+            f"Raw MTConnect batch decodes to different text than at capture: {location}"
+        )

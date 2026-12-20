@@ -29,7 +29,7 @@ def test_migration_bootstrap_is_strict_fast_forward_only() -> None:
     assert "Test-ApprovedRemote" in script
     assert '"symbolic-ref", "--quiet", "--short", "HEAD"' in script
     assert '"status", "--porcelain=v1", "--untracked-files=all"' in script
-    assert '"fetch", "--no-tags", $ApprovedRemote, $ApprovedBranch' in script
+    assert '"fetch", "--no-tags", $ApprovedRemote, "refs/heads/main"' in script
     assert '"merge-base", "--is-ancestor"' in script
     assert '"merge", "--ff-only", $target' in script
     assert '"cat-file", "-e", "${target}:$path"' in script
@@ -106,8 +106,9 @@ def test_windows_migration_script_has_valid_powershell_syntax() -> None:
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows migration smoke")
+@pytest.mark.parametrize("case", ["fast-forward", "current", "missing", "mismatch", "revoked"])
 def test_windows_migration_fast_forwards_fake_legacy_checkout_and_resumes(
-    tmp_path: Path,
+    tmp_path: Path, case: str,
 ) -> None:
     fake_root = tmp_path / "legacy checkout"
     fake_root.mkdir()
@@ -117,8 +118,12 @@ def test_windows_migration_fast_forwards_fake_legacy_checkout_and_resumes(
     start_marker = tmp_path / "started.txt"
     command_log = tmp_path / "commands.txt"
 
-    current = "1" * 40
-    target = "2" * 40
+    target = "b" * 40
+    current = target if case in {"current", "missing"} else "a" * 40
+    pin = fake_root / ".git" / "msh-approved-main"
+    pin.parent.mkdir()
+    if case != "missing":
+        pin.write_bytes(((current if case == "mismatch" else target) + "\r\n").encode())
 
     git_cmd = fake_bin / "git.cmd"
     git_cmd.write_text(
@@ -132,6 +137,7 @@ def test_windows_migration_fast_forwards_fake_legacy_checkout_and_resumes(
         "if /I \"%1\"==\"status\" (exit /b 0)\n"
         "if /I \"%1\"==\"fetch\" (exit /b 0)\n"
         "if /I \"%1\"==\"cat-file\" (exit /b 0)\n"
+        "if /I \"%1\"==\"merge-base\" if defined FCP_FAKE_REVOKE echo invalid>\"%FCP_FAKE_REVOKE%\"\n"
         "if /I \"%1\"==\"merge-base\" (exit /b 0)\n"
         "if /I \"%1\"==\"merge\" (echo merged>\"%FCP_FAKE_MERGED%\"&exit /b 0)\n"
         "if /I \"%1\"==\"rev-parse\" if /I \"%2\"==\"--verify\" (\n"
@@ -163,7 +169,11 @@ def test_windows_migration_fast_forwards_fake_legacy_checkout_and_resumes(
     )
 
     env = os.environ.copy()
-    env["PATH"] = str(fake_bin) + os.pathsep + env["PATH"]
+    system32 = Path(os.environ["SystemRoot"]) / "System32"
+    env["PATH"] = os.pathsep.join(map(str, (fake_bin, system32, system32 / "WindowsPowerShell/v1.0")))
+    env["MSH_APPROVED_MAIN"] = target
+    if case == "revoked":
+        env["FCP_FAKE_REVOKE"] = str(pin)
     env["FCP_FAKE_ROOT"] = str(fake_root)
     env["FCP_FAKE_CURRENT"] = current
     env["FCP_FAKE_TARGET"] = target
@@ -190,18 +200,27 @@ def test_windows_migration_fast_forwards_fake_legacy_checkout_and_resumes(
         timeout=30,
     )
 
+    if case in {"missing", "mismatch", "revoked"}:
+        assert completed.returncode != 0
+        assert "release_not_approved" in completed.stderr
+        assert not merge_marker.exists()
+        assert not start_marker.exists()
+        return
     assert completed.returncode == 0, completed.stderr or completed.stdout
-    assert merge_marker.exists()
+    assert merge_marker.exists() == (case == "fast-forward")
     assert start_marker.exists()
     assert "Migration complete." in completed.stdout
 
     log = command_log.read_text(encoding="utf-8").casefold()
     assert "docker info" in log
     assert "docker compose version" in log
-    assert "fetch --no-tags origin main" in log
-    assert f"merge --ff-only {target}" in log
+    assert "fetch --no-tags origin refs/heads/main" in log
+    if case == "fast-forward":
+        assert f"merge --ff-only {target}" in log
+        assert log.index("docker info") < log.index("merge --ff-only")
+    else:
+        assert "merge --ff-only" not in log
     assert "start --resume" in log
-    assert log.index("docker info") < log.index("merge --ff-only")
     assert "git reset" not in log
     assert "git clean" not in log
     assert "git stash" not in log

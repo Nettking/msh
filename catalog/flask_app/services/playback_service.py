@@ -17,10 +17,13 @@ from typing import Any
 
 import pandas as pd
 
-from catalog.common.artifact_registry import read_raw_table
-from catalog.common.artifact_registry import read_table_columns
-from catalog.common.timeline_exports import build_state_interval_export, build_timeline_rows_export
+from catalog.common.artifact_registry import read_raw_table, read_table_columns
 from catalog.common.telemetry_cache import TelemetryCache, cached_cache_status
+from catalog.common.timeline_exports import (
+    build_state_interval_export,
+    build_timeline_rows_export,
+)
+from catalog.common.timestamps import coerce_timestamp_column, parse_timestamp_series
 
 REQUIRED_PLAYBACK_COLUMNS = {"timestamp", "machine_id", "state"}
 DEFAULT_LIVE_SIGNAL_COLUMNS = ["Srpm", "Sload", "Sovr", "Fovr", "Frapidovr"]
@@ -395,8 +398,7 @@ def _playback_index_entry_for_path(
     missing = {"timestamp", "machine_id"}.difference(frame.columns)
     if missing:
         return None
-    frame = frame.copy()
-    frame["timestamp"] = pd.to_datetime(frame["timestamp"], errors="coerce")
+    frame = coerce_timestamp_column(frame, "timestamp", context="playback index", drop=False)
     frame["machine_id"] = frame["machine_id"].astype("string").str.strip()
     frame = frame.dropna(subset=["timestamp", "machine_id"])
     frame = frame[frame["machine_id"] != ""]
@@ -627,8 +629,8 @@ def compute_playback_delay(
     Bad timestamps, non-positive deltas, or invalid speeds fall back to a short
     safe delay so playback remains usable instead of stalling the browser.
     """
-    previous = pd.to_datetime(previous_timestamp, errors="coerce", utc=True)
-    current = pd.to_datetime(current_timestamp, errors="coerce", utc=True)
+    previous = pd.to_datetime(previous_timestamp, format="ISO8601", errors="coerce", utc=True)
+    current = pd.to_datetime(current_timestamp, format="ISO8601", errors="coerce", utc=True)
     safe_fallback = fallback_delay if pd.notna(fallback_delay) and float(fallback_delay) > 0 else 0.05
     safe_max_delay = max_delay if pd.notna(max_delay) and float(max_delay) > 0 else safe_fallback
     safe_speed = float(speed) if pd.notna(speed) and float(speed) > 0 else 1.0
@@ -711,8 +713,7 @@ def prepare_playback_frame(df: pd.DataFrame) -> pd.DataFrame:
     when they use ``state == intervention_candidate`` and do not already include
     an explicit flag column.
     """
-    frame = df.copy()
-    frame["timestamp"] = pd.to_datetime(frame["timestamp"], errors="coerce")
+    frame = coerce_timestamp_column(df, "timestamp", context="playback frame", drop=False)
     frame["machine_id"] = frame["machine_id"].astype("string").str.strip()
     frame["state"] = frame["state"].astype("string").str.strip()
     if "intervention_candidate" not in frame.columns:
@@ -729,7 +730,7 @@ def validate_playback_frame(df: pd.DataFrame) -> PlaybackValidation:
     if missing:
         return PlaybackValidation(False, f"Missing required source columns: {', '.join(missing)}")
 
-    if not pd.to_datetime(df["timestamp"], errors="coerce").notna().any():
+    if not parse_timestamp_series(df["timestamp"], context="playback validation").notna().any():
         return PlaybackValidation(False, "'timestamp' has no parseable values.")
     if not _has_non_empty_values(df["machine_id"]):
         return PlaybackValidation(False, "'machine_id' has no non-empty values.")

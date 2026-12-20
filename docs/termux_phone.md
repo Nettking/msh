@@ -187,32 +187,7 @@ A phone that already has the Federation update agent can be included in the **cu
 
 If leadership has transferred through a valid leadership term, the successor current leader owns the update controls; the immutable Federation creator does not retain them merely because it created the Federation.
 
-Existing phone installations from before this capability need one bootstrap update and one supported restart:
-
-```bash
-cd ~/fcp
-bash termux/fcp-phone.sh update
-bash termux/fcp-phone.sh start
-```
-
-After that bootstrap, future approved Federation updates do not require a separate Termux update command.
-
-The manual phone update command remains available:
-
-```bash
-cd ~/fcp
-bash termux/fcp-phone.sh update
-```
-
-Normal manual updates pull the latest `main`, reuse the installed Linux/Python environment, and restart FCP automatically when it was already running. The application checkout is mounted into the container, so ordinary Python, template, CSS, JavaScript, and documentation changes do not reinstall dependencies.
-
-The updater fingerprints `Dockerfile` and `requirements.txt`. It performs the slower clean rebuild only when either file changes, the installed Python environment fails validation, or no container exists. Force that recovery path explicitly with:
-
-```bash
-bash termux/fcp-phone.sh rebuild
-```
-
-External `data` and `results` directories remain preserved in both paths. Custom browser setup is also preserved, including a connected laptop model provider. Human-auth state under the persistent data directory is preserved by normal phone updates/rebuilds.
+Follow [host release approval](release_approval.md) before requesting any update. The direct phone update command is disabled and exits before stopping the runtime. Older agents need a separate, approved bootstrap. Local rebuilds only rebuild the installed source and cannot authorize a new release.
 
 ## Federation pairing and current leader
 

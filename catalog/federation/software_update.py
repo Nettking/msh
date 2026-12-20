@@ -7,7 +7,9 @@ choices remain local constants.
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 import subprocess
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
@@ -82,6 +84,46 @@ class UpdateInspection:
             self.request_id,
             trial,
         )
+
+
+def _approval(root: Path, name: str) -> str | None:
+    """Read a host provisioned pin outside the tracked tree. Fail closed."""
+    if any(os.environ.get(key) for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")):
+        return None
+    git_dir = root / ".git"
+    path = git_dir / name
+    try:
+        directory = git_dir.lstat()
+        entry = path.lstat()
+        if (
+            not stat.S_ISDIR(directory.st_mode)
+            or not stat.S_ISREG(entry.st_mode)
+            or any(getattr(s, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                   for s in (directory, entry))
+            or not 40 <= entry.st_size <= 42
+        ):
+            return None
+        with path.open("rb") as stream:
+            match = re.fullmatch(rb"([0-9a-f]{40})(?:\r?\n)?", stream.read(43))
+        return match[1].decode("ascii") if match and len(match[0]) == entry.st_size else None
+    except OSError:
+        return None
+
+
+def release_approved(root: Path, target: str) -> bool:
+    return bool(target) and _approval(root, "msh-approved-main") == target
+
+
+def trial_approved(root: Path, target: str) -> bool:
+    # Only a dedicated development checkout can opt into one trial SHA.
+    # Even an invalid primary approval file rules out development mode.
+    try:
+        (root / ".git" / "msh-approved-main").lstat()
+    except FileNotFoundError:
+        return bool(target) and _approval(root, "msh-development-trial") == target
+    except OSError:
+        return False
+    return False
 
 
 class GitUpdateAdapter:
@@ -159,6 +201,7 @@ class GitUpdateAdapter:
             "target_unavailable": (
                 "The requested commit is unavailable from approved main."
             ),
+            "release_not_approved": "This release requires local operator approval.",
             "update_failed": "The safe fast-forward update did not complete.",
         }
         if code == "dirty":
@@ -179,6 +222,8 @@ class GitUpdateAdapter:
         same checkout guarantees without also requiring an update target.
         """
 
+        if self.remote != "origin" or self.branch != APPROVED_BRANCH:
+            return self._failure("unsupported_checkout"), None
         inside = self._git("rev-parse", "--show-toplevel")
         if inside.returncode or Path(inside.stdout.strip()).resolve() != self.root:
             return self._failure("unsupported_checkout"), None
@@ -232,7 +277,7 @@ class GitUpdateAdapter:
                 return failure
             current = str(baseline)
             if fetch:
-                fetched = self._git("fetch", "--no-tags", self.remote, self.branch)
+                fetched = self._git("fetch", "--no-tags", self.remote, "refs/heads/main")
                 if fetched.returncode:
                     return self._failure("remote_unavailable", current)
             ref = (
@@ -240,12 +285,14 @@ class GitUpdateAdapter:
                 if fetch
                 else f"refs/remotes/{self.remote}/{self.branch}"
             )
-            candidate = target.lower() if target else self._resolve(ref)
+            candidate = target if target is not None else self._resolve(ref)
             if candidate is None or not OID_RE.fullmatch(candidate):
                 return self._failure("target_unavailable", current, target)
             approved_tip = self._resolve(ref)
-            if approved_tip is None or not self._ancestor(candidate, approved_tip):
+            if candidate != approved_tip:
                 return self._failure("target_unavailable", current, candidate)
+            if not release_approved(self.root, candidate):
+                return self._failure("release_not_approved", current, candidate)
             if current == candidate:
                 return UpdateInspection("up_to_date", current, candidate)
             if self._ancestor(current, candidate):
@@ -332,7 +379,7 @@ class GitUpdateAdapter:
 
         if not BRANCH_RE.fullmatch(branch) or not self._remote_is_approved():
             return None
-        fetched = self._git("fetch", "--no-tags", "--", self.remote, branch)
+        fetched = self._git("fetch", "--no-tags", "--", self.remote, f"refs/heads/{branch}")
         if fetched.returncode:
             return None
         return self._resolve("FETCH_HEAD")
@@ -364,6 +411,11 @@ class GitUpdateAdapter:
                 inspection.message,
                 inspection.running_commit,
                 request_id,
+            )
+        if not release_approved(self.root, target):
+            return replace(
+                self._failure("release_not_approved", inspection.current_commit, target),
+                request_id=request_id,
             )
         # No checkout/reset/clean/stash: merge --ff-only is the sole mutation.
         applied = self._git("merge", "--ff-only", target)

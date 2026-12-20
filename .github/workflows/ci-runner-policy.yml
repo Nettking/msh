@@ -18,6 +18,21 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/data/
+            !/results/
+            !/example-data/
+            /example-data/*.md
+            !/test-evidence/
+            !/.kiro/
+            !/docs/implementation/digital_twin_from_recorder_data.md
+      - name: Check publication workspace and memory reserve
+        shell: bash
+        run: bash scripts/ci_publication_guard.sh
       - uses: ./.github/actions/self-hosted-python
         with:
           python-version: "3.12"

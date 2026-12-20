@@ -271,7 +271,17 @@ function Set-RelaunchedNonce([string]$Nonce, [string]$PreviousNonce) {
     if (-not [string]::IsNullOrWhiteSpace($PreviousNonce)) {
         $markArguments += @('--previous-process-nonce', $PreviousNonce)
     }
-    Invoke-Python (Get-AgentArguments $markArguments) | Out-Null
+    $result = Invoke-Python (Get-AgentArguments $markArguments)
+    if ($result.ExitCode -ne 0) { return $false }
+    try {
+        $answer = (Last-Text $result.Output) | ConvertFrom-Json -ErrorAction Stop
+        if ($answer.marked -isnot [bool]) { return $false }
+        if ($answer.marked) { return $true }
+        # A completed update no longer owns retries of the installed runtime.
+        return (-not [string]::IsNullOrWhiteSpace($PreviousNonce) -and
+            $answer.restart_installed -is [bool] -and $answer.restart_installed)
+    }
+    catch { return $false }
 }
 
 function Start-Recorder(
@@ -350,7 +360,10 @@ try {
             if ($replacementPending) {
                 # Recorded before the child starts, so the replacement must be
                 # proven to be exactly this process and not an earlier survivor.
-                Set-RelaunchedNonce $nonce $previousReplacementNonce
+                if (-not (Set-RelaunchedNonce $nonce $previousReplacementNonce)) {
+                    [Console]::Error.WriteLine('The recorder release handoff was not approved.')
+                    exit 5
+                }
                 $replacementPending = $false
                 $previousReplacementNonce = ''
                 if ($childOwner -eq $TrialChild) {

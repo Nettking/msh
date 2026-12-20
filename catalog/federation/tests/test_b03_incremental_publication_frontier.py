@@ -8,11 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from catalog.federation.errors import FederationValidationError
 from catalog.federation.incremental_recorder_publication import (
     IncrementalRecorderArchiveReconciler,
 )
 from catalog.federation.outbox import OutboxState
+from catalog.federation.recorder_publication import LOCAL_INTEGRITY_ERROR
 from catalog.federation.tests.test_recorder_publication import (
     SAMPLE_XML,
     RecordingClient,
@@ -572,10 +572,11 @@ def test_reconciler_rejects_invalid_first_batch_machine_id(
 
     monkeypatch.setattr(reconciler, "_read_observations", altered_observations)
 
-    with pytest.raises(FederationValidationError) as caught:
-        reconciler.reconcile()
+    # H4: the invalid batch fences its own source instead of ending the cycle.
+    result = reconciler.reconcile()
 
-    assert caught.value.code == expected_code
+    assert result.quarantine.total == 1
+    assert result.quarantine.sources[0].error_code == expected_code
     assert outbox.pending() == ()
     assert reconciler.frontier.pending(source_name="Mazak", instance_id=77)
 
@@ -644,8 +645,12 @@ def test_malformed_initialized_marker_fails_closed_without_rescanning(
         raise AssertionError("malformed marker triggered an archive scan")
 
     monkeypatch.setattr(store, "scan_raw_batches", refuse_lifetime_scan)
-    with pytest.raises(MtconnectProtocolError, match="state|identity"):
-        reconciler.reconcile()
+    # R1: the malformed marker fences this source (fail closed, no archive scan) instead
+    # of ending reconciliation for every source.
+    result = reconciler.reconcile()
+    assert result.enqueued == 0
+    (fenced,) = result.quarantine.sources
+    assert (fenced.source_name, fenced.error_code) == ("Mazak", LOCAL_INTEGRITY_ERROR)
 
 
 def test_recreated_archive_root_invalidates_initialized_marker(tmp_path):

@@ -1,6 +1,7 @@
 """HTTP client and runtime loop for the sequence-based MTConnect recorder."""
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import logging
@@ -36,8 +37,10 @@ from .limits import (
 from .model import (
     MtconnectProtocolError,
     ProbeModel,
+    RecorderIngressLimitError,
     SourceCheckpoint,
     StoredBatch,
+    StreamHeader,
     _bool_from_env,
     _float_from_env,
     _int_from_env,
@@ -48,18 +51,22 @@ from .model import (
     _utc_now,
     _write_json_atomic,
     normalize_agent_base_url,
+    preserve_corrupt_state,
+    read_state_file,
 )
 from .native_identity import runtime_identity
 from .parsing import (
     parse_probe,
     parse_stream_header,
+    parse_stream_header_prefix,
     parse_streams,
     plan_sequence,
     validate_batch_continuity,
 )
 from .recovery_frontier import RecorderRecoveryFrontier
 from .schema_compat import CHECKPOINT_SCHEMA, LEGACY_CHECKPOINT_SCHEMAS
-from .storage import DurableRecorderStore
+from .storage import DurableRecorderStore, decode_archive_bytes
+from .xml_text import decode_xml_payload
 
 RESPONSE_BYTE_LIMITS = {
     "current": MAX_CURRENT_RESPONSE_BYTES,
@@ -212,9 +219,10 @@ class MtconnectClient:
                 except ValueError:
                     declared_bytes = -1
                 if declared_bytes > limit:
-                    raise MtconnectProtocolError(
+                    raise RecorderIngressLimitError(
                         f"MTConnect /{endpoint} response exceeds maximum {limit} bytes "
-                        f"(declared {declared_bytes})."
+                        f"(declared {declared_bytes}).",
+                        kind="bytes",
                     )
 
             payload = bytearray()
@@ -242,11 +250,14 @@ class MtconnectClient:
                     break
                 payload.extend(chunk)
                 if len(payload) > limit:
-                    raise MtconnectProtocolError(
-                        f"MTConnect /{endpoint} response exceeds maximum {limit} bytes."
+                    raise RecorderIngressLimitError(
+                        f"MTConnect /{endpoint} response exceeds maximum {limit} bytes.",
+                        kind="bytes",
                     )
             try:
-                body = bytes(payload).decode(response.encoding or "utf-8").strip()
+                body = decode_xml_payload(
+                    bytes(payload), response.headers.get("Content-Type")
+                )
             except (LookupError, UnicodeDecodeError) as exc:
                 raise MtconnectProtocolError(
                     f"MTConnect /{endpoint} response was not valid text."
@@ -386,6 +397,8 @@ def _managed_configuration(payload: Mapping[str, Any]) -> tuple[dict[str, str], 
 
 LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 log = logging.getLogger("recorder")
+#: How long /current is skipped after it exceeded an ingress limit (D2).
+CURRENT_OVERSIZED_RETRY_SECONDS = 300
 log.setLevel(logging.INFO)
 log.handlers.clear()
 formatter = logging.Formatter(
@@ -572,6 +585,9 @@ class RecorderRuntime:
         self.observations_written = 0
         self.raw_batches_written = 0
         self.gaps_detected = 0
+        # D1/D2: rate limits for repeated operator warnings, per source (monotonic time).
+        self._decoding_warned_until: dict[str, float] = {}
+        self._current_oversized_until: dict[str, float] = {}
         self.capture_schedule_count = 0
         self.last_capture_scheduled_at: str | None = None
         self.recording_started_at: str | None = None
@@ -603,7 +619,22 @@ class RecorderRuntime:
         register_stop_target(self)
 
     def load_state(self) -> None:
-        payload = _read_json(STATE_FILE)
+        # M2: a missing, a corrupt and an unreadable checkpoint are different
+        # situations. An unreadable one raises RecorderStateUnavailableError
+        # rather than silently triggering a full archive replay.
+        status, payload = read_state_file(STATE_FILE)
+        if status == "corrupt":
+            preserved = preserve_corrupt_state(STATE_FILE)
+            log.error(
+                "Recorder checkpoint %s is not valid JSON; preserved a copy as %s and "
+                "recovering from the durable archive.",
+                STATE_FILE,
+                preserved or "(copy failed)",
+            )
+            return
+        if status == "missing":
+            log.info("No recorder checkpoint at %s; starting from the durable archive.", STATE_FILE)
+            return
         schema = payload.get("schema")
         if schema != _CHECKPOINT_SCHEMA and schema not in _LEGACY_CHECKPOINT_SCHEMAS:
             if payload:
@@ -1127,7 +1158,15 @@ class RecorderRuntime:
                     expected=expected,
                 )
                 if lookup.initialized:
-                    archive_refs = [lookup.ref] if lookup.ref is not None else []
+                    ref = lookup.ref
+                    if ref is None and lookup.orphan is not None:
+                        ref = self._register_orphan_archive(
+                            lookup.orphan,
+                            source_name=source_name,
+                            archive_source_name=archive_source_name,
+                            probe=probe,
+                        )
+                    archive_refs = [ref] if ref is not None else []
                 else:
                     # Upgrade compatibility: pay the lifetime scan once, then
                     # persist a fixed clear frontier for all later healthy polls.
@@ -1165,6 +1204,8 @@ class RecorderRuntime:
                 xml_text,
                 source_name=source_name,
                 probe=probe,
+                # M2: replay keeps the original receipt time from the manifest.
+                received_at=ref.received_at,
                 max_observations=MAX_OBSERVATIONS_PER_BATCH,
                 max_sequence_span=MAX_SEQUENCE_SPAN,
             )
@@ -1237,12 +1278,206 @@ class RecorderRuntime:
                 batch.last_observation_sequence,
             )
 
+    def _register_orphan_archive(self, orphan, *, source_name: str, archive_source_name: str, probe):
+        """Write the manifest a crash prevented, from the archived bytes themselves (M1).
+
+        The recovery pointer verified the bytes against its identity. They are parsed
+        again with the original receipt time, checked against the pointer's bounds and
+        registered under the same name, so the range is neither archived twice nor
+        lost when the Agent no longer holds it.
+        """
+        archived = gzip.decompress(orphan.raw_path.read_bytes())
+        xml_text = decode_archive_bytes(
+            archived,
+            orphan.raw_encoding,
+            origin="archive-recovery",
+            location=orphan.raw_path,
+            errors=orphan.raw_decode_errors,
+        )
+        batch = parse_streams(
+            xml_text,
+            source_name=source_name,
+            probe=probe,
+            received_at=orphan.received_at,
+            max_observations=MAX_OBSERVATIONS_PER_BATCH,
+            max_sequence_span=MAX_SEQUENCE_SPAN,
+        )
+        if (
+            batch.first_observation_sequence,
+            batch.last_observation_sequence,
+            batch.header.next_sequence,
+            len(batch.observations),
+        ) != (
+            orphan.first_sequence,
+            orphan.last_sequence,
+            orphan.next_sequence,
+            orphan.observation_count,
+        ):
+            raise MtconnectProtocolError(
+                f"Archived batch does not match its recovery pointer: {orphan.raw_path}"
+            )
+        ref = self.store.store_raw_batch(
+            source_name=archive_source_name,
+            requested_from=orphan.requested_from,
+            xml_text=xml_text,
+            batch=batch,
+        )
+        if ref.raw_sha256 != orphan.raw_sha256:
+            raise MtconnectProtocolError(
+                f"Archived batch identity changed while it was registered: {orphan.raw_path}"
+            )
+        log.warning(
+            "[%s] registered archived sequences %s-%s whose manifest a crash prevented",
+            source_name,
+            orphan.first_sequence,
+            orphan.last_sequence,
+        )
+        return ref
+
+    def _report_text_decoding(self, source_name: str, xml_text: str) -> None:
+        """Record and (at most every 5 minutes) log a response decoded with substitutions (D1)."""
+        notes = tuple(getattr(xml_text, "notes", ()))
+        if not notes:
+            return
+        self.store.record_event(
+            source_name=source_name,
+            event_type="text_decoding_degraded",
+            payload={
+                "encoding": getattr(xml_text, "encoding", None),
+                "encoding_source": getattr(xml_text, "encoding_source", None),
+                "notes": list(notes),
+            },
+        )
+        now = time.monotonic()
+        if self._decoding_warned_until.get(source_name, 0.0) <= now:
+            log.warning(
+                "[%s] MTConnect response text decoded with substitutions (%s); the exact bytes are archived",
+                source_name,
+                "; ".join(notes),
+            )
+            self._decoding_warned_until[source_name] = now + 300.0
+
+    def _advance_past_recorded_loss(
+        self,
+        *,
+        source_name: str,
+        base_url: str,
+        machine_id: str,
+        instance_id: int,
+        next_sequence: int,
+        probe_sha256: str,
+    ) -> None:
+        """Move the checkpoint past sequences already recorded as lost (D2).
+
+        Without this, a loss at the end of the Agent's window was detected, fetched and
+        recorded again on every poll until newer data arrived. The loss is a
+        discontinuity, so the carried signal state is cleared as at every gap (E1): the
+        next batch must not carry values from before the loss. A source without a
+        checkpoint for this Agent instance -- a first capture, or an Agent restart whose
+        first observation was lost -- gets one, so it stops refetching the loss (E6).
+        """
+        with self.lock:
+            previous = self.checkpoints.get(source_name)
+            if previous is not None and previous.agent_instance_id == instance_id:
+                if previous.next_sequence >= next_sequence:
+                    return
+                checkpoint = replace(
+                    previous,
+                    next_sequence=next_sequence,
+                    latest_values={},
+                    updated_at=_utc_now(),
+                )
+            else:
+                checkpoint = SourceCheckpoint(
+                    source_name=source_name,
+                    base_url=base_url,
+                    machine_id=previous.machine_id if previous is not None else machine_id,
+                    agent_instance_id=instance_id,
+                    next_sequence=next_sequence,
+                    probe_sha256=probe_sha256,
+                    storage_aliases=list(previous.storage_aliases) if previous is not None else [],
+                )
+            self.checkpoints[source_name] = checkpoint
+            self.save_state()
+        RecorderRecoveryFrontier(self.store).mark_clear(
+            source_name=source_name, instance_id=instance_id, next_sequence=next_sequence
+        )
+
+    def _current_header(self, client, *, source_name: str, checkpoint) -> StreamHeader:
+        """Return the Agent's stream header, even when /current exceeds the limits (H1).
+
+        /current is only used for its header. A very large current state -- one big
+        table, say -- used to fail every poll before any sample was requested. The
+        fallback reads just the Header of a one-sequence sample.
+        """
+        now = time.monotonic()
+        if self._current_oversized_until.get(source_name, 0.0) <= now:
+            try:
+                header = parse_stream_header(client.fetch_current())
+            except RecorderIngressLimitError as exc:
+                # D2: warn once per episode and skip /current for a while, instead of
+                # one failing request and one warning on every poll.
+                if source_name not in self._current_oversized_until:
+                    log.warning(
+                        "[%s] /current exceeds a recorder ingress limit (%s); reading headers from "
+                        "one-sequence samples, retrying /current every %d s",
+                        source_name,
+                        exc,
+                        CURRENT_OVERSIZED_RETRY_SECONDS,
+                    )
+                self._current_oversized_until[source_name] = now + CURRENT_OVERSIZED_RETRY_SECONDS
+            else:
+                if self._current_oversized_until.pop(source_name, None) is not None:
+                    log.info("[%s] /current is within the recorder ingress limits again", source_name)
+                return header
+        start = checkpoint.next_sequence if checkpoint is not None else 1
+        return parse_stream_header_prefix(client.fetch_sample(from_sequence=max(1, start), count=1))
+
+    def _fetch_within_limits(self, client, *, source_name: str, expected: int, probe, count: int = 0):
+        """Fetch and parse from ``expected``, halving the count on ingress limits (H1).
+
+        Returns ``(sample_xml, batch, count_used)``, or ``None`` when sequence
+        ``expected`` alone exceeds the limits. The limits are never raised or bypassed.
+        """
+        count = max(1, min(count or BATCH_SIZE, BATCH_SIZE))
+        while True:
+            try:
+                sample_xml = client.fetch_sample(from_sequence=expected, count=count)
+                batch = parse_streams(
+                    sample_xml,
+                    source_name=source_name,
+                    probe=probe,
+                    max_observations=MAX_OBSERVATIONS_PER_BATCH,
+                    max_sequence_span=MAX_SEQUENCE_SPAN,
+                )
+                return sample_xml, batch, count
+            except RecorderIngressLimitError as exc:
+                if exc.kind not in RecorderIngressLimitError.SIZE_KINDS:
+                    # More observations or sequences than requested: the Agent
+                    # ignored ``count``. That is a protocol violation, not a large
+                    # observation, so nothing is skipped or recorded as lost.
+                    raise
+                if count == 1:
+                    log.warning(
+                        "[%s] sequence %s alone exceeds a recorder ingress limit (%s); recording it as lost",
+                        source_name,
+                        expected,
+                        exc,
+                    )
+                    return None
+                count = max(1, count // 2)
+                log.info(
+                    "[%s] /sample from %s exceeds a recorder ingress limit; retrying with count=%s",
+                    source_name,
+                    expected,
+                    count,
+                )
+
     def capture_source(self, source_name: str, base_url: str) -> CaptureResult:
         try:
             client = MtconnectClient(base_url, timeout=REQUEST_TIMEOUT)
-            current_xml = client.fetch_current()
-            current_header = parse_stream_header(current_xml)
             checkpoint = self.checkpoints.get(source_name)
+            current_header = self._current_header(client, source_name=source_name, checkpoint=checkpoint)
 
             # Recover any raw batch that reached disk before a previous crash.
             if checkpoint is not None:
@@ -1372,21 +1607,43 @@ class RecorderRuntime:
                 else {}
             )
 
+            count_hint = BATCH_SIZE
+            loss_recorded_through: int | None = None
             while batches < MAX_BATCHES_PER_CYCLE and not self.stop_event.is_set():
                 if expected > current_header.last_sequence:
                     break
 
-                sample_xml = client.fetch_sample(
-                    from_sequence=expected,
-                    count=BATCH_SIZE,
-                )
-                batch = parse_streams(
-                    sample_xml,
+                fetched = self._fetch_within_limits(
+                    client,
                     source_name=source_name,
+                    expected=expected,
                     probe=current_probe,
-                    max_observations=MAX_OBSERVATIONS_PER_BATCH,
-                    max_sequence_span=MAX_SEQUENCE_SPAN,
+                    count=count_hint,
                 )
+                if fetched is None:
+                    # H1: this one sequence exceeds the finite ingress limits even
+                    # when requested alone. Record it as an attributed loss and move
+                    # on instead of retrying until the Agent buffer rolls over.
+                    self.store.record_gap(
+                        source_name=source_name,
+                        instance_id=current_header.instance_id,
+                        missing_from=expected,
+                        missing_to=expected,
+                        reason="recorder_ingress_limit",
+                        agent_first_sequence=current_header.first_sequence,
+                        agent_last_sequence=current_header.last_sequence,
+                    )
+                    with self.lock:
+                        self.gaps_detected += 1
+                    expected += 1
+                    compatibility_values = {}
+                    count_hint = 1
+                    loss_recorded_through = expected
+                    continue
+                sample_xml, batch, used_count = fetched
+                self._report_text_decoding(source_name, sample_xml)
+                # Grow back towards BATCH_SIZE after a burst instead of re-probing it.
+                count_hint = min(BATCH_SIZE, used_count * 2)
 
                 if batch.header.instance_id != current_header.instance_id:
                     self.store.record_event(
@@ -1470,6 +1727,15 @@ class RecorderRuntime:
                 if expected > current_header.last_sequence:
                     break
 
+            if loss_recorded_through is not None:
+                self._advance_past_recorded_loss(
+                    source_name=source_name,
+                    base_url=base_url,
+                    machine_id=last_machine_id,
+                    instance_id=current_header.instance_id,
+                    next_sequence=expected,
+                    probe_sha256=current_probe.sha256,
+                )
             timestamp = _utc_now()
             with self.lock:
                 source = self.source_status.setdefault(source_name, {})

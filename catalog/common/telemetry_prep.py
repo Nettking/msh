@@ -7,10 +7,18 @@ markers, coercing columns to numeric, and preparing sortable timestamp columns.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
+
+from catalog.common.timestamps import (
+    NaivePolicy,
+    coerce_timestamp_column,
+)
+
+LOGGER = logging.getLogger(__name__)
 
 
 def replace_unavailable(series: pd.Series) -> pd.Series:
@@ -35,24 +43,30 @@ def prepare_timestamp_column(
     drop_invalid: bool = True,
     sort: bool = True,
     reset_index: bool = False,
+    naive: NaivePolicy = "utc",
 ) -> pd.DataFrame:
-    """Parse one timestamp column and optionally drop invalid/sort rows.
+    """Parse one timestamp column and optionally drop invalid rows and sort.
 
-    Returns a copied dataframe with ``time_col`` converted via
-    ``pandas.to_datetime(errors='coerce')``.
+    Returns a copy with ``time_col`` as timezone-aware UTC, parsed by
+    :func:`catalog.common.timestamps.parse_timestamps`: every value is parsed on its
+    own, so mixed precision and row order cannot cause valid rows to be lost. The
+    parse report, including the number of rows dropped, is stored in
+    ``result.attrs["timestamp_parse"]``, and dropped rows are logged.
     """
-    prepared = df.copy()
-    prepared[time_col] = pd.to_datetime(prepared[time_col], errors="coerce")
-
-    if drop_invalid:
-        prepared = prepared[prepared[time_col].notna()].copy()
+    prepared = coerce_timestamp_column(
+        df, time_col, context=f"{time_col!r} column", drop=drop_invalid, naive=naive
+    )
+    summary = prepared.attrs["timestamp_parse"]
+    anomalies = prepared.attrs["timestamp_anomalies"]
 
     if sort:
-        prepared = prepared.sort_values(time_col)
+        prepared = prepared.sort_values(time_col, kind="stable")
 
     if reset_index:
         prepared = prepared.reset_index(drop=True)
 
+    prepared.attrs["timestamp_parse"] = summary
+    prepared.attrs["timestamp_anomalies"] = anomalies
     return prepared
 
 

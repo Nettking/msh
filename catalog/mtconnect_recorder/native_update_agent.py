@@ -49,6 +49,7 @@ from catalog.federation.software_update import (
     APPROVED_REPOSITORY,
     OID_RE,
     GitUpdateAdapter,
+    release_approved,
 )
 
 from .native_identity import NONCE_RE
@@ -490,6 +491,8 @@ class NativeRecorderUpdateAgent:
 
         status = self._supervised_recorder()
         self._await_pending_federation_update(request_id, target)
+        if not release_approved(self.root, target):
+            raise UpdateRefused("release_not_approved", "Local release approval is required.")
         intent = activation_intent(
             request_id=request_id,
             target_commit=target,
@@ -868,6 +871,13 @@ class NativeRecorderUpdateAgent:
             self.paths.activation_file.unlink(missing_ok=True)
             if active.get("stage") != STAGE_SOURCE_UPDATED:
                 active = self._fast_forward(active, target)
+            else:
+                # A saved source-updated record cannot authorize a new launch.
+                checked = self.prevalidate(target)
+                if checked.state != "up_to_date" or checked.current_commit != target:
+                    raise UpdateRefused("update_failed", "The checkout no longer matches.")
+            if not release_approved(self.root, target):
+                raise UpdateRefused("release_not_approved", "Local release approval is required.")
         except UpdateRefused as refused:
             self._fail(request_id, target, refused)
             return self._plan(False, "update", refused.code)
@@ -942,6 +952,11 @@ class NativeRecorderUpdateAgent:
             STAGE_RECORDER_EXITED,
         }:
             return False
+        # The supervisor calls this immediately before launching the replacement.
+        target = str(active.get("target_commit") or "")
+        failure, current = self.adapter.checkout_baseline()
+        if failure is not None or current != target or not release_approved(self.root, target):
+            return False
         # An older source may have created this journal before owner metadata
         # was recorded. Its exact original child status can prove the owner;
         # an unrelated supervisor cannot supply it on its own assertion.
@@ -961,6 +976,21 @@ class NativeRecorderUpdateAgent:
             supervisor_session=self.supervisor_session,
         )
         return True
+
+    def same_installed_retry(self, previous_nonce: str) -> bool:
+        """A settled activation no longer has a journal nonce to transfer."""
+        if self.journal.active() or self.trial.journal.active():
+            return False
+        status = self.recorder_status()
+        if (
+            not status.present
+            or status.process_nonce != previous_nonce
+            or status.supervisor_session != self.supervisor_session
+            or process_is_running(status.pid)
+        ):
+            return False
+        failure, current = self.adapter.checkout_baseline()
+        return failure is None and bool(current) and current == status.build_commit
 
     def _mark_update_retry(self, nonce: str, previous_nonce: str) -> bool:
         """Transfer only a pending update's exited child to its owned retry."""
@@ -988,7 +1018,7 @@ class NativeRecorderUpdateAgent:
             or process_is_running(status.pid)
         ):
             return False
-        inspection = self.adapter.inspect(target=target, fetch=False)
+        inspection = self.adapter.inspect(target=target, fetch=True)
         if inspection.state != "up_to_date" or inspection.current_commit != target:
             return False
         # advance updates the journal's audit time, not the original deadline.

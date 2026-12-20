@@ -1,4 +1,15 @@
-# Retain the local capture, but do not redistribute telemetry without provenance.
+# Synthetic example capture with no MSH telemetry; public (classified by the researcher on
+# 2026-12-19, see example-data/PROVENANCE.md). Left out of source archives only for size.
 /example-data/2026-03-23.jsonl export-ignore
-# The analysis also contains identifiers and production details from a capture.
+# Example data is stored byte for byte, so the SHA-256 in example-data/PROVENANCE.md holds in
+# every checkout, including Windows checkouts with core.autocrlf enabled.
+/example-data/** -text
+# Implementation note that may contain identifying production details. Its provenance has not
+# been established, so it stays out of source archives (see example-data/README.md).
 /docs/implementation/digital_twin_from_recorder_data.md export-ignore
+
+# Keep research notes, operational records and working directories out of source bundles.
+/.kiro export-ignore
+/data export-ignore
+/results export-ignore
+/test-evidence export-ignore

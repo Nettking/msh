@@ -10,15 +10,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import sqlite3
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from catalog.mtconnect_recorder.model import RawBatchRef, SourceCheckpoint
+from catalog.mtconnect_recorder.model import (
+    MtconnectProtocolError,
+    RawBatchRef,
+    SourceCheckpoint,
+    json_safe,
+)
 from catalog.mtconnect_recorder.schema_compat import (
     SUPPORTED_CHECKPOINT_SCHEMAS,
     is_supported_checkpoint_schema,
@@ -33,6 +40,7 @@ from .recorder_delivery import (
     RecorderDeliveryProgressObserver,
     RecorderDeliveryRunResult,
 )
+from .recorder_payload import is_storage_timestamp
 
 RECORDER_TELEMETRY_SCHEMA = "fcp.mtconnect.observations.v1"
 RECORDER_DATASET_SCHEMA_NAME = "fcp.mtconnect.observations"
@@ -201,6 +209,101 @@ QUARANTINE_CODES = frozenset(
     }
 )
 
+#: Error code for a data-dependent failure outside the named codes (H4). Like the
+#: named codes, it fences one source instead of ending the cycle for every source.
+UNEXPECTED_PUBLICATION_ERROR = "recorder-publication-unexpected-error"
+SYSTEMIC_PUBLICATION_ERROR = "recorder-publication-systemic-error"
+
+#: Contract-level codes that stay fatal for the whole cycle: they describe the
+#: publication target or the recorder state, not one source's archive content.
+FATAL_RECONCILE_CODES = frozenset(
+    {
+        "recorder-session-mismatch",
+        "malformed-recorder-state",
+        "recorder-state-unavailable",
+        "unsupported-recorder-state",
+    }
+)
+
+#: Unexpected exceptions raised while turning one source's archive into
+#: publications. MtconnectProtocolError (local frontier and archive integrity),
+#: outbox and delivery failures are not listed and still end the cycle.
+_SOURCE_LOCAL_FAULTS = (KeyError, TypeError, ValueError, AttributeError, RecursionError)
+
+#: R1: a local integrity error -- an unreadable or inconsistent publication frontier
+#: record, raw archive or manifest -- concerns one source's files. It fences that
+#: source like any other archive fault; it no longer ends the cycle for every source.
+LOCAL_INTEGRITY_ERROR = "recorder-local-integrity-error"
+
+#: D8 counts the same unexpected error in every source as systemic. RecursionError is
+#: raised by input nesting depth, so each source can genuinely have it (E2).
+_INPUT_DEPENDENT_FAULTS = frozenset({"RecursionError"})
+
+#: Reconcile failures after which rows already in the outbox are still delivered (E2).
+#: SQLite errors are left out: they point at the outbox that delivery would use.
+_RECONCILE_FAILURES_DELIVERED_AROUND = (
+    FederationValidationError,
+    OSError,
+    RuntimeError,
+    TypeError,
+    ValueError,
+)
+
+LOGGER = logging.getLogger(__name__)
+
+
+#: Longest published copy of an unreadable timestamp, the bound of other published text.
+MAX_INVALID_TIMESTAMP_TEXT = 512
+
+
+def _invalid_timestamp_text(timestamp: Any) -> str:
+    """The unreadable timestamp as bounded, printable text (N4).
+
+    Printable text of at most 512 bytes - the rule for every other published text
+    field - is published as sent. Anything else - control characters, lone surrogates,
+    longer text, numbers or lists - is published JSON-escaped (ASCII) and cut to 512
+    characters. The local files keep the exact value.
+    """
+    if isinstance(timestamp, str):
+        text = timestamp
+    else:
+        try:
+            text = json.dumps(timestamp, ensure_ascii=False, default=str)
+        except (ValueError, RecursionError):
+            text = f"<unreadable {type(timestamp).__name__}>"
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:  # lone surrogates: never published as sent
+        size = MAX_INVALID_TIMESTAMP_TEXT + 1
+    if size <= MAX_INVALID_TIMESTAMP_TEXT and not any(
+        ord(character) < 32 or ord(character) == 127 for character in text
+    ):
+        return text
+    escaped = json.dumps(text, ensure_ascii=True)[1:-1]
+    return escaped if len(escaped) <= MAX_INVALID_TIMESTAMP_TEXT else escaped[: MAX_INVALID_TIMESTAMP_TEXT - 3] + "..."
+
+
+def _publishable_timestamp(value: dict[str, Any]) -> dict[str, Any]:
+    """Publish an Agent timestamp the storage contract cannot read as missing (E3).
+
+    Such a batch used to be enqueued as captured. Storage rejected it on every retry
+    and the source's later batches queued behind it. The text the Agent sent is kept
+    in ``timestamp_invalid``; the local files keep the observation as received.
+    """
+    timestamp = value.get("timestamp")
+    if timestamp is None:
+        if value.get("timestamp_missing") is True:
+            return value
+        return {**value, "timestamp_missing": True}
+    if is_storage_timestamp(timestamp):
+        return value
+    return {
+        **value,
+        "timestamp": None,
+        "timestamp_missing": True,
+        "timestamp_invalid": _invalid_timestamp_text(timestamp),
+    }
+
 #: Bounded sample of quarantined sources carried in one reconcile result.
 MAX_REPORTED_QUARANTINED_SOURCES = 8
 
@@ -216,6 +319,10 @@ class RecorderReconcileResult:
     enqueued: int
     already_enqueued: int
     quarantine: QuarantineSummary = QuarantineSummary()
+    #: Batches already in the outbox whose re-derived content differs (H4).
+    divergent_existing: int = 0
+    # A bounded page made progress but may not have exhausted discovery (RB1-b).
+    continue_discovery: bool = False
 
 
 @dataclass(frozen=True)
@@ -423,6 +530,9 @@ class RecorderArchiveReconciler:
                     f"observation_file:{index}",
                     "line must contain a JSON object",
                 )
+            # Files written before M4 can hold bare NaN/Infinity tokens; publish them
+            # as explicit text rather than letting one value halt publication (H4).
+            value = _publishable_timestamp(json_safe(value))
             sequence = value.get("sequence")
             if isinstance(sequence, bool) or not isinstance(sequence, int):
                 raise FederationValidationError(
@@ -611,6 +721,30 @@ class RecorderArchiveReconciler:
             return "unknown"
         return field[:MAX_QUARANTINE_IDENTITY_CHARS]
 
+    def _enqueue(self, counters: dict[str, int], **kwargs: Any) -> tuple[Any, bool | None]:
+        """Enqueue one chunk; a divergent re-derivation keeps the first version (H4).
+
+        Batch identities include the raw archive digest, so the same identity with
+        different content means only derived fields changed -- for example a batch
+        rebuilt after a lost checkpoint. The version already in the outbox is the
+        one consumers may have received; raising here used to end every later
+        reconcile cycle for every source. The divergence is counted and logged.
+        """
+        try:
+            return self.queue.enqueue(**kwargs)
+        except FederationValidationError as exc:
+            if exc.code != "idempotency-conflict":
+                # Any other outbox refusal concerns the outbox itself, not this
+                # source's data: it must end the cycle, not fence the source (H4).
+                exc._fcp_outbox_fault = True  # type: ignore[attr-defined]
+                raise
+            counters["divergent"] = counters.get("divergent", 0) + 1
+            LOGGER.warning(
+                "kept the outbox version of %s: its re-derived content differs",
+                kwargs.get("batch_id", "unknown batch"),
+            )
+            return None, None
+
     def _reconcile_source(
         self,
         source_name: str,
@@ -736,7 +870,8 @@ class RecorderArchiveReconciler:
                     raw_last_sequence=ref.last_sequence,
                     observations=chunk,
                 )
-                _entry, created = self.queue.enqueue(
+                _entry, created = self._enqueue(
+                    counters,
                     session_id=self.target.session_id,
                     group_id=self.target.group_id,
                     dataset_id=dataset_id,
@@ -751,7 +886,7 @@ class RecorderArchiveReconciler:
                 )
                 if created:
                     counters["enqueued"] += 1
-                else:
+                elif created is not None:
                     counters["existing"] += 1
 
     def reconcile(self) -> RecorderReconcileResult:
@@ -764,6 +899,8 @@ class RecorderArchiveReconciler:
             "existing": 0,
         }
         quarantined: list[QuarantinedSource] = []
+        unexpected_types: list[str] = []
+        integrity_faults = 0
         for source_name in sorted(checkpoints):
             try:
                 self._reconcile_source(
@@ -771,9 +908,38 @@ class RecorderArchiveReconciler:
                     checkpoints[source_name],
                     counters,
                 )
-            except FederationValidationError as exc:
-                if exc.code not in QUARANTINE_CODES:
+            except (FederationValidationError, MtconnectProtocolError, *_SOURCE_LOCAL_FAULTS) as exc:
+                # H4: a fault in one source's data or files fences that source only,
+                # whatever its code; contract-level codes and outbox failures still end
+                # the cycle.
+                if isinstance(exc, FederationValidationError) and (
+                    exc.code in FATAL_RECONCILE_CODES or getattr(exc, "_fcp_outbox_fault", False)
+                ):
                     raise
+                integrity = isinstance(exc, MtconnectProtocolError)
+                unexpected = not integrity and not isinstance(exc, FederationValidationError)
+                if integrity:
+                    # R1: one source's corrupt frontier record or archive used to stop
+                    # publication for every source.
+                    integrity_faults += 1
+                    exc = FederationValidationError(
+                        LOCAL_INTEGRITY_ERROR, type(exc).__name__, "local archive integrity"
+                    )
+                elif unexpected:
+                    original = type(exc).__name__
+                    unexpected_types.append(original)
+                    exc = FederationValidationError(
+                        UNEXPECTED_PUBLICATION_ERROR, original, "unexpected archive fault"
+                    )
+                # H4: every quarantine is visible in the log, not only in the cycle report.
+                LOGGER.log(
+                    logging.ERROR if integrity else logging.WARNING,
+                    "quarantined recorder source %s (%s) at %s; other sources continue",
+                    source_name,
+                    exc.code,
+                    self._quarantine_identity(exc),
+                    exc_info=unexpected or integrity,
+                )
                 # One unusable archive item used to end the whole cycle, and
                 # the next cycle failed on the same item again. Nothing after
                 # it was ever published -- not the rest of this source's
@@ -799,12 +965,40 @@ class RecorderArchiveReconciler:
                     )
                 )
 
+        if len(checkpoints) > 1 and integrity_faults == len(checkpoints):
+            # N3: the same local fault in every source - an unreadable publication
+            # state root, say - is the environment, not one source's files.
+            LOGGER.error("every recorder source failed a local integrity check; treating it as a systemic fault")
+            raise FederationValidationError(
+                SYSTEMIC_PUBLICATION_ERROR,
+                "MtconnectProtocolError",
+                "every source failed a local integrity check",
+            )
+        if (
+            len(checkpoints) > 1
+            and len(unexpected_types) == len(checkpoints)
+            and len(set(unexpected_types)) == 1
+            and unexpected_types[0] not in _INPUT_DEPENDENT_FAULTS
+        ):
+            # D8: one unexpected error in every source points at code or environment,
+            # not at one archive: fail the cycle instead of reporting each source degraded.
+            LOGGER.error(
+                "every recorder source failed with %s; treating it as a systemic fault",
+                unexpected_types[0],
+            )
+            raise FederationValidationError(
+                SYSTEMIC_PUBLICATION_ERROR,
+                unexpected_types[0],
+                "every source failed with the same unexpected error",
+            )
         return RecorderReconcileResult(
             scanned_batches=counters["scanned"],
             eligible_batches=counters["eligible"],
             publication_chunks=counters["chunks"],
             enqueued=counters["enqueued"],
             already_enqueued=counters["existing"],
+            divergent_existing=counters.get("divergent", 0),
+            continue_discovery=bool(counters.get("continue_discovery")),
             quarantine=QuarantineSummary(
                 total=len(quarantined),
                 sources=tuple(quarantined[:MAX_REPORTED_QUARANTINED_SOURCES]),
@@ -837,6 +1031,7 @@ class RecorderFederationPublisher:
 
 #: No tombstones at all, for a cycle that could not read the outbox.
 _NO_RETIREMENT = RetiredSummary(total=0, datasets=(), truncated=False)
+_NO_QUARANTINE = QuarantineSummary()
 
 #: Publication health, worst first. ``failing`` means the worker cycle itself
 #: could not complete; ``degraded`` means delivery works but some evidence has
@@ -856,6 +1051,12 @@ class RecorderWorkerCycleResult:
     # degraded health cannot be forgotten by a restart or left stale by a
     # repair: it is never remembered in the first place, only observed.
     retirement: RetiredSummary = _NO_RETIREMENT
+    # Q1: the sources fenced by the latest completed reconcile. A cycle reconciles
+    # only when capture commits or the quarantine retry is due, so a report that
+    # read quarantine from its own reconcile alone said "publishing" in most cycles
+    # while a source stayed fenced. The worker re-reports the latest result in
+    # every cycle until a reconcile finds the source healthy.
+    quarantine: QuarantineSummary = _NO_QUARANTINE
 
 
 #: Failures one bounded publication cycle must survive rather than escape on.
@@ -914,8 +1115,12 @@ class RecorderPublicationCycleReport:
 
     @property
     def quarantined_sources(self) -> int:
-        reconcile = None if self.result is None else self.result.reconcile
-        return 0 if reconcile is None else reconcile.quarantine.total
+        if self.result is None:
+            return 0
+        reconcile = self.result.reconcile
+        if reconcile is not None:
+            return reconcile.quarantine.total
+        return self.result.quarantine.total  # Q1: the latest reconcile's result
 
     @property
     def healthy(self) -> bool:
@@ -984,7 +1189,15 @@ class RecorderFederationDeliveryWorker:
         self.cycle_observer = cycle_observer
         self._last_checkpoint_stamp: tuple[int, int] | None = None
         self._reconciled_once = False
+        self._continue_discovery = False
+        # H4: a quarantined source is retried after this interval even when no new
+        # capture changes the checkpoint, so a repaired archive resumes publishing.
+        self.quarantine_retry_seconds = 60.0
+        self._quarantine_retry_at: float | None = None
+        # Q1: what the latest completed reconcile fenced, re-reported in every cycle.
+        self._quarantine: QuarantineSummary = _NO_QUARANTINE
         self._consecutive_failures = 0
+        self._last_failure_code: str | None = None
         self._dropped_reports = 0
         self.last_cycle_stage: str | None = None
         self.cycle_stage_observer: Callable[..., None] | None = None
@@ -1003,7 +1216,7 @@ class RecorderFederationDeliveryWorker:
                 if reconcile is not None:
                     progress.update({key: getattr(reconcile, key) for key in (
                         "scanned_batches", "eligible_batches", "publication_chunks",
-                        "enqueued", "already_enqueued",
+                        "enqueued", "already_enqueued", "divergent_existing",
                     )})
                     progress["quarantined"] = reconcile.quarantine.total
                 if delivery is not None:
@@ -1061,8 +1274,13 @@ class RecorderFederationDeliveryWorker:
         stamp = self._checkpoint_stamp()
         changed = (
             force_reconcile
+            or self._continue_discovery
             or not self._reconciled_once
             or stamp != self._last_checkpoint_stamp
+            or (
+                self._quarantine_retry_at is not None
+                and time.monotonic() >= self._quarantine_retry_at
+            )
         )
         reconcile: RecorderReconcileResult | None = None
         startup_probe_pending = self.queue.startup_probe_pending
@@ -1104,21 +1322,39 @@ class RecorderFederationDeliveryWorker:
                     for entry in pending_snapshot
                 )
 
+        reconcile_failure: BaseException | None = None
         if changed and (
             force_reconcile
             or not current_backlog
             or not startup_probe_pending
         ):
             self._set_cycle_stage("reconcile", observer=observer, observation_failed=on_loss)
-            reconcile = await asyncio.to_thread(
-                observed_reconciliation, self.reconciler,
-                observer=reconcile_observer, observation_failed=on_loss,
-            )
-            # Record the stamp observed before reconciliation. If capture commits
-            # again during the scan, the next cycle sees the newer stamp and
-            # reconciles again rather than losing that wakeup.
-            self._last_checkpoint_stamp = stamp
-            self._reconciled_once = True
+            try:
+                reconcile = await asyncio.to_thread(
+                    observed_reconciliation, self.reconciler,
+                    observer=reconcile_observer, observation_failed=on_loss,
+                )
+            except _RECONCILE_FAILURES_DELIVERED_AROUND as exc:
+                if getattr(exc, "_fcp_outbox_fault", False):
+                    raise
+                # E2: a failed reconcile used to end the cycle before delivery, so rows
+                # already durable in the outbox stayed pending even after storage
+                # recovered. They are delivered now; the cycle still fails with the
+                # reconcile error below, and the next cycle reconciles again.
+                reconcile_failure = exc
+            else:
+                # Record the stamp observed before reconciliation. If capture commits
+                # again during the scan, the next cycle sees the newer stamp and
+                # reconciles again rather than losing that wakeup.
+                self._last_checkpoint_stamp = stamp
+                self._reconciled_once = True
+                self._continue_discovery = reconcile.continue_discovery
+                self._quarantine_retry_at = (
+                    time.monotonic() + self.quarantine_retry_seconds
+                    if reconcile.quarantine.total
+                    else None
+                )
+                self._quarantine = reconcile.quarantine
 
         self._set_cycle_stage("delivery", observer=observer, observation_failed=on_loss, reconcile=reconcile)
         if progress_observer is None:
@@ -1141,12 +1377,16 @@ class RecorderFederationDeliveryWorker:
             destination_id=self.queue.destination_id,
             schema_id=RECORDER_STORAGE_SCHEMA,
         )
+        if reconcile_failure is not None:
+            self.last_cycle_stage = "reconcile"  # the stage that failed
+            raise reconcile_failure
         self._set_cycle_stage(None, observer=observer, observation_failed=on_loss)
         return RecorderWorkerCycleResult(
             checkpoint_changed=changed,
             reconcile=reconcile,
             delivery=delivery,
             retirement=retirement,
+            quarantine=self._quarantine,
         )
 
     def _report(self, report: RecorderPublicationCycleReport) -> None:
@@ -1187,6 +1427,15 @@ class RecorderFederationDeliveryWorker:
                 # this required loop forever while every health surface still
                 # reported an ordinary running publisher.
                 self._consecutive_failures += 1
+                code = str(getattr(exc, "code", type(exc).__name__))
+                if self._consecutive_failures == 1 or code != self._last_failure_code:
+                    LOGGER.error(
+                        "recorder publication cycle failed (%s); capture continues and "
+                        "the next cycle retries from durable state",
+                        code,
+                        exc_info=not isinstance(exc, FederationValidationError),
+                    )
+                self._last_failure_code = code
                 self._report(
                     RecorderPublicationCycleReport(
                         result=None,
@@ -1195,7 +1444,13 @@ class RecorderFederationDeliveryWorker:
                     )
                 )
             else:
+                if self._consecutive_failures:
+                    LOGGER.info(
+                        "recorder publication recovered after %d failed cycle(s)",
+                        self._consecutive_failures,
+                    )
                 self._consecutive_failures = 0
+                self._last_failure_code = None
                 self._report(
                     RecorderPublicationCycleReport(result=result)
                 )

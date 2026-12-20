@@ -11,13 +11,17 @@ from .model import (
     MtconnectProtocolError,
     ParsedBatch,
     ProbeModel,
+    RecorderIngressLimitError,
     SequencePlan,
     SourceCheckpoint,
     StreamHeader,
+    _colliding_items,
     _find_first,
     _local_name,
     _try_number,
     _utc_now,
+    ambiguous_data_item_ids,
+    signal_key,
 )
 
 
@@ -57,6 +61,31 @@ def parse_stream_header(xml_text: str) -> StreamHeader:
     header = _find_first(root, "Header")
     if header is None:
         raise MtconnectProtocolError("MTConnect document did not contain Header.")
+    return _stream_header_from_element(header)
+
+
+def parse_stream_header_prefix(xml_text: str, *, chunk_chars: int = 65536) -> StreamHeader:
+    """Read only the leading Header of a stream document (H1).
+
+    Used when the whole document exceeds the structural budget, for example a
+    /current response that carries a very large table. Parsing stops at the end of
+    the Header element, so the rest of the document is never turned into a tree.
+    """
+    parser = ET.XMLPullParser(events=("start", "end"))
+    for offset in range(0, len(xml_text), chunk_chars):
+        parser.feed(xml_text[offset : offset + chunk_chars])
+        for event, element in parser.read_events():
+            name = _local_name(element.tag)
+            if event == "start" and name == "MTConnectError":
+                raise MtconnectProtocolError("MTConnect Agent returned an error document.")
+            if event == "end" and name == "Header":
+                return _stream_header_from_element(element)
+            if event == "start" and name == "Streams":
+                raise MtconnectProtocolError("MTConnect document did not contain Header.")
+    raise MtconnectProtocolError("MTConnect document did not contain Header.")
+
+
+def _stream_header_from_element(header: ET.Element) -> StreamHeader:
     required = ("instanceId", "firstSequence", "lastSequence", "nextSequence")
     missing = [name for name in required if header.attrib.get(name) is None]
     if missing:
@@ -219,13 +248,15 @@ def parse_streams(
     first_sequence: int | None = None
     last_sequence: int | None = None
 
+    ambiguous = ambiguous_data_item_ids(probe)
     for ordinal, (stream_context, category, element) in enumerate(
         _iter_stream_observations(root)
     ):
         if ordinal >= max_observations:
-            raise MtconnectProtocolError(
+            raise RecorderIngressLimitError(
                 "MTConnect response contained more than "
-                f"{max_observations} observations."
+                f"{max_observations} observations.",
+                kind="observations",
             )
         attributes = dict(element.attrib)
         sequence_raw = attributes.get("sequence")
@@ -241,9 +272,10 @@ def parse_streams(
                 sequence if last_sequence is None else max(last_sequence, sequence)
             )
             if last_sequence - first_sequence + 1 > max_sequence_span:
-                raise MtconnectProtocolError(
+                raise RecorderIngressLimitError(
                     "MTConnect response sequence span exceeds maximum "
-                    f"{max_sequence_span}."
+                    f"{max_sequence_span}.",
+                    kind="sequence_span",
                 )
 
         data_item_id = attributes.get("dataItemId")
@@ -285,7 +317,7 @@ def parse_streams(
             "machine_id": machine_id,
             "agent_instance_id": header.instance_id,
             "sequence": sequence,
-            "timestamp": attributes.get("timestamp") or received,
+            "timestamp": attributes.get("timestamp") or None,
             "received_at": received,
             "data_item_id": data_item_id,
             "name": attributes.get("name") or metadata.get("name"),
@@ -294,7 +326,11 @@ def parse_streams(
             "observation_type": observation_type,
             "type": metadata.get("type") or observation_type,
             "sub_type": metadata.get("sub_type"),
-            "value": _try_number(native_value),
+            "value": _try_number(
+                native_value,
+                allow_exponent=category == "SAMPLE",
+                allow_leading_zeros=category == "SAMPLE",
+            ),
             "native_value": native_value,
             "unit": metadata.get("units"),
             "units": metadata.get("units"),
@@ -313,7 +349,24 @@ def parse_streams(
             "constraints": metadata.get("constraints", []),
             "probe_sha256": probe.sha256 if probe else None,
         }
+        if record["timestamp"] is None:
+            # L1: never substitute received_at for a missing Agent timestamp.
+            record["timestamp_missing"] = True
+        record["signal_key"] = signal_key(record, ambiguous=ambiguous)
         observations.append(record)
+
+    # M3: without a probe (or for names the probe does not list), names that more
+    # than one data item of a device uses within this document are disambiguated too.
+    seen_here = _colliding_items(
+        (str(record.get("machine_id")), record.get("name"), str(record["data_item_id"]))
+        for record in observations
+        if record.get("data_item_id")
+    )
+    if seen_here - ambiguous:
+        widened = ambiguous | seen_here
+        for record in observations:
+            if str(record.get("data_item_id")) in seen_here:
+                record["signal_key"] = signal_key(record, ambiguous=widened)
 
     return ParsedBatch(
         header=header,

@@ -9,7 +9,7 @@ def test_compose_defines_installable_language_model_provider() -> None:
 
     assert "model-provider:" in compose
     assert 'profiles: ["provider"]' in compose
-    assert "${FCP_PROVIDER_BIND:-0.0.0.0}:${FCP_PROVIDER_PORT:-11434}:11434" in compose
+    assert "${FCP_PROVIDER_BIND:-127.0.0.1}:${FCP_PROVIDER_PORT:-11434}:11434" in compose
     assert (
         "    volumes:\n"
         "      - type: volume\n"

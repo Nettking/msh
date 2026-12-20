@@ -95,6 +95,7 @@ DEPENDENCY_PATHS: tuple[str, ...] = (
     "requirements-dev.txt",
     "constraints.txt",
     "constraints-phase2.txt",
+    "constraints-release.txt",
     "pyproject.toml",
     "setup.cfg",
     "setup.py",

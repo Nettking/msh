@@ -112,6 +112,7 @@ class IncrementalRecorderArchiveReconciler(RecorderArchiveReconciler):
             "publication_chunks": result.publication_chunks,
             "enqueued": result.enqueued,
             "already_enqueued": result.already_enqueued,
+            "divergent_existing": result.divergent_existing,
             "quarantined": result.quarantine.total,
         },
     )
@@ -380,11 +381,12 @@ class IncrementalRecorderArchiveReconciler(RecorderArchiveReconciler):
 
         variants: dict[tuple[int, int, int], PendingPublication] = {}
         superseded: list[PendingPublication] = []
-        for pending in self._pending_for_source(
+        page = self._pending_for_source(
             source_name,
             checkpoint,
             limit=pending_limit,
-        ):
+        )
+        for pending in page:
             ref = pending.ref
             identity = (ref.first_sequence, ref.last_sequence, ref.next_sequence)
             current = variants.get(identity)
@@ -421,6 +423,7 @@ class IncrementalRecorderArchiveReconciler(RecorderArchiveReconciler):
             ),
         )
 
+        advanced = bool(superseded)
         for pending in ordered:
             ref: RawBatchRef = pending.ref
             archive_source_name = pending.archive_source_name
@@ -513,7 +516,8 @@ class IncrementalRecorderArchiveReconciler(RecorderArchiveReconciler):
                     observations=chunk,
                 )
                 self._observe_stage("outbox-enqueue", archive_source_name)
-                _entry, created = self.queue.enqueue(
+                _entry, created = self._enqueue(
+                    counters,
                     session_id=self.target.session_id,
                     group_id=self.target.group_id,
                     dataset_id=dataset_id,
@@ -526,7 +530,7 @@ class IncrementalRecorderArchiveReconciler(RecorderArchiveReconciler):
                 )
                 if created:
                     counters["enqueued"] += 1
-                else:
+                elif created is not None:
                     counters["existing"] += 1
 
             # All chunks now have a durable outbox representation (new or
@@ -535,6 +539,13 @@ class IncrementalRecorderArchiveReconciler(RecorderArchiveReconciler):
             # the pointer intact because control never reaches this line.
             self._observe_stage("pending-retirement", archive_source_name)
             self.frontier.retire(pending)
+            advanced = True
+
+        # RB1-b: a stopped recorder will never advance its checkpoint again.
+        # Pay for at most one more bounded page per cycle. Never busy-loop on
+        # uncommitted records or a quarantined source.
+        if advanced and len(page) == pending_limit:
+            counters["continue_discovery"] = 1
 
 
 __all__ = [

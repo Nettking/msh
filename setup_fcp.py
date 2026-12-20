@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import argparse
 import os
-from pathlib import Path
 import secrets
 import subprocess
+from pathlib import Path
 
 from catalog.command_setup import (
     COMMAND_PROFILES,
@@ -381,7 +381,11 @@ def main() -> int:
             "  python setup_fcp.py --profile language-model-provider "
             "--ai-profile edge-small --start --pull-model"
         )
-        print("Connect another FCP device to http://<this-laptop-ip>:11434")
+        print(
+            "The provider defaults to 127.0.0.1:11434. For an approved peer, "
+            "restrict access and set FCP_PROVIDER_BIND to a trusted private address. "
+            "See docs/connected_capabilities.md."
+        )
     elif plan.one_shot_service:
         print(f"One-shot profile selected: {plan.profile}")
     else:

@@ -236,9 +236,11 @@ def main(argv: list[str] | None = None) -> int:
         previous = args.previous_process_nonce
         if previous is not None and not NONCE_RE.fullmatch(previous):
             parser.error("--previous-process-nonce must be 32 hexadecimal characters.")
-        print(json.dumps({"marked": agent.mark_relaunched(
-            nonce, previous_process_nonce=previous
-        )}))
+        marked = agent.mark_relaunched(nonce, previous_process_nonce=previous)
+        reply = {"marked": marked}
+        if previous and not marked and previous != nonce:
+            reply["restart_installed"] = agent.same_installed_retry(previous)
+        print(json.dumps(reply))
         return 0
 
     if args.watch_trial:

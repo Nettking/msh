@@ -256,6 +256,8 @@ Do not manually delete only part of Federation or human-auth state. Partial dele
 
 ## Federation-wide software updates
 
+Each host requires [local release approval](release_approval.md) for the exact current main tip. Branch trials are disabled by default and reserved for isolated development checkouts.
+
 The **current operational leader** can run **Check for updates** and then explicitly choose **Update all devices**.
 
 The normal update path is manual. Each normal FCP installation's host update agent independently validates the exact approved commit, clean working tree, approved repository/branch, and fast-forward relationship before changing source or Docker runtime.
@@ -439,7 +441,10 @@ python3 -m catalog.federation.model_resource_pull \
   --target model-provider --model "${FCP_PROVIDER_MODEL:-smollm2:360m}"
 ```
 
-Port `11434` is published for the provider profile. Restrict it to a trusted LAN or VPN. The process selection alone does not grant Federation contribution authority.
+The provider publishes port `11434` on loopback by default. To allow a trusted
+peer, follow [the provider binding instructions](connected_capabilities.md#enable-a-trusted-peer-explicitly).
+Review older `.env` files for `FCP_PROVIDER_BIND=0.0.0.0` before starting a provider.
+The process selection alone does not grant Federation contribution authority.
 
 ### One-shot preparation
 

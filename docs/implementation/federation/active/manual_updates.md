@@ -25,8 +25,8 @@ Every host independently verifies:
 4. that `origin` is canonical `this repository` on GitHub with no embedded
    credentials, query, or fragment;
 5. that the working tree is clean, including untracked files;
-6. that the target commit exists and is reachable from the freshly fetched
-   approved `main` tip;
+6. that the requested commit equals both the freshly fetched main tip
+   and the [operator approval](../../../release_approval.md) for this host,
 7. that the current checkout can reach the target by fast-forward only.
 
 The sole source mutation is `git merge --ff-only <exact-commit>`. There is no

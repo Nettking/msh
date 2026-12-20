@@ -161,6 +161,8 @@ class Fixture:
         _git("push", "-q", "origin", TRIAL_BRANCH, cwd=self.upstream)
         self.trial = _git("rev-parse", "--verify", "HEAD^{commit}", cwd=self.upstream)
 
+        self.trial_pin = self.root / ".git" / "msh-development-trial"
+        self.trial_pin.write_bytes(self.trial.encode())
         self.paths = NativeRecorderUpdatePaths(self.data)
         self.paths.directory.mkdir(parents=True, exist_ok=True)
         self.paths.status_file.parent.mkdir(parents=True, exist_ok=True)
@@ -485,6 +487,7 @@ def test_a_commit_not_on_the_named_branch_refuses_before_the_stop(
 
     other = fixture.publish_new_main()
 
+    fixture.trial_pin.write_bytes(other.encode())
     result = _refusal(fixture, branch=TRIAL_BRANCH, commit=other)
 
     assert result["code"] == "target_not_on_branch"
@@ -506,6 +509,7 @@ def test_a_dependency_change_refuses_before_the_recorder_is_stopped(
     fixture: Fixture, alive: set[int]
 ) -> None:
     changed = fixture.publish_dependency_change()
+    fixture.trial_pin.write_bytes(changed.encode())
 
     result = _refusal(fixture, commit=changed)
 
@@ -1373,6 +1377,8 @@ def test_an_ordinary_main_update_still_fast_forwards_and_verifies(
 
     target = fixture.publish_new_main()
     fixture.write_status()
+    fixture.trial_pin.unlink()
+    (fixture.root / ".git" / "msh-approved-main").write_bytes(target.encode())
     fixture.write_pending("req-plain", target)
     native_update.write_json_atomic(
         fixture.paths.request_file,
@@ -1823,3 +1829,54 @@ def test_the_watchdog_reports_a_stop_request_the_trial_ignored(
     assert outcome["outcome"] == TRIAL_FAILED
     assert outcome["stopped"] is False
     assert alive == {TRIAL_PID}
+
+
+@pytest.mark.parametrize("kind", ["missing", "wrong", "production"])
+def test_h2_no_trial_probe_or_stop_on_unapproved_host(
+    fixture: Fixture, alive: set[int], kind: str
+) -> None:
+    if kind == "missing":
+        fixture.trial_pin.unlink()
+    elif kind == "wrong":
+        fixture.trial_pin.write_bytes(fixture.safe.encode())
+    else:
+        (fixture.root / ".git" / "msh-approved-main").write_bytes(fixture.safe.encode())
+    fixture.write_status()
+    fixture.write_pending("req-trial", fixture.trial)
+    fixture.queue_trial("req-trial")
+    fixture.agent().poll_once()
+    assert not fixture.probe.calls
+    assert not fixture.paths.activation_file.exists()
+    assert fixture.trial_result("req-trial")["code"] == "trial_not_approved"
+    assert fixture.head() == fixture.safe
+
+
+def test_h2_interrupted_trial_cannot_launch_after_approval_withdrawn(
+    fixture: Fixture, alive: set[int]
+) -> None:
+    _start_trial(fixture)
+    fixture.trial_pin.unlink()
+    alive.discard(RECORDER_PID)
+    plan = fixture.agent().finalize_after_exit()
+    assert plan["mode"] == "rollback"
+    assert plan["build_commit"] == fixture.safe
+    assert fixture.head() == fixture.safe
+
+
+def test_h2_final_handoff_refuses_revoked_trial(fixture: Fixture, alive: set[int]) -> None:
+    _start_trial(fixture)
+    alive.discard(RECORDER_PID)
+    agent = fixture.agent()
+    assert agent.finalize_after_exit()["mode"] == "trial"
+    fixture.trial_pin.unlink()
+    assert not agent.mark_relaunched(TRIAL_NONCE)
+    assert agent.trial.journal.active()["stage"] == TRIAL_STARTING
+
+
+def test_h2_final_handoff_refuses_changed_trial_tree(fixture: Fixture, alive: set[int]) -> None:
+    record = _start_trial(fixture)
+    alive.discard(RECORDER_PID)
+    agent = fixture.agent()
+    assert agent.finalize_after_exit()["mode"] == "trial"
+    (Path(record["trial_root"]) / "start_recorder.py").write_text("changed\n")
+    assert not agent.mark_relaunched(TRIAL_NONCE)

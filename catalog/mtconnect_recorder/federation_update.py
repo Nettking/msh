@@ -30,13 +30,16 @@ from _thread import interrupt_main
 from pathlib import Path
 from typing import Any
 
+from catalog.federation.software_update import release_approved, trial_approved
 from catalog.flask_app.services.federation_active_leader_runtime import (
     ActiveLeaderFederationUpdateEventProcessor,
 )
 from catalog.flask_app.services.federation_update_handoff import HostUpdateHandoff
 
 from .native_identity import process_nonce, production_root, supervisor_session
+from .native_trial import TrialJournal
 from .native_update import (
+    ActivationDecision,
     NativeRecorderUpdatePaths,
     evaluate_activation,
     pending_federation_updates,
@@ -327,6 +330,7 @@ class RecorderUpdateActivationWatcher:
             raise ValueError("poll_seconds must be positive")
         self.paths = NativeRecorderUpdatePaths(data_directory)
         self.poll_seconds = float(poll_seconds)
+        self.repository_root = production_root(environment) or REPOSITORY_ROOT
         self.process_nonce = process_nonce(environment)
         self.supervisor_session = supervisor_session(environment)
         self.pid = int(os.getpid() if pid is None else pid)
@@ -371,7 +375,7 @@ class RecorderUpdateActivationWatcher:
         value = read_json(self.paths.activation_file)
         if value is None:
             return None
-        return evaluate_activation(
+        decision = evaluate_activation(
             value,
             pid=self.pid,
             process_nonce=self.process_nonce,
@@ -380,6 +384,24 @@ class RecorderUpdateActivationWatcher:
                 self.paths.federation_state_file
             ),
         )
+        if not decision.accepted:
+            return decision
+        target = decision.target_commit or ""
+        trial = TrialJournal(self.paths.trial_journal_file).active()
+        if trial and trial.get("request_id") == decision.request_id:
+            # Restore never runs a branch. The supervisor independently checks
+            # the pinned safe HEAD before it will restart the permanent checkout.
+            if trial.get("restore") is True:
+                approved = trial.get("safe_commit") == target
+            else:
+                approved = trial.get("trial_commit") == target and trial_approved(
+                    self.repository_root, target
+                )
+        else:
+            approved = release_approved(self.repository_root, target)
+        if approved:
+            return decision
+        return ActivationDecision(False, "release_not_approved", decision.request_id, target)
 
     def poll_once(self) -> bool:
         """Return whether an approved update activation stopped capture."""

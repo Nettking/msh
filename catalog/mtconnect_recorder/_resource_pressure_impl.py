@@ -20,13 +20,13 @@ from __future__ import annotations
 
 import errno
 import json
+import logging
 import sys
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from hashlib import sha256
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -40,6 +40,7 @@ from catalog.federation.host_resources import (
     assess_measurement,
 )
 
+from .archive_identity import archive_payload
 from .limits import (
     MAX_COMPATIBILITY_BATCH_BYTES,
     MAX_COMPATIBILITY_STATE_BYTES,
@@ -47,13 +48,23 @@ from .limits import (
     MAX_PROBE_RESPONSE_BYTES,
     MAX_SAMPLE_RESPONSE_BYTES,
 )
-from .model import ParsedBatch, ProbeModel, _slug, _utc_now, _write_bytes_atomic
+from .model import (
+    ParsedBatch,
+    ProbeModel,
+    _slug,
+    _utc_now,
+    _write_bytes_atomic,
+    json_safe,
+)
 from .schema_compat import (
     CHECKPOINT_SCHEMA,
     PROBE_MANIFEST_SCHEMA,
     RAW_BATCH_MANIFEST_SCHEMA,
 )
-from .storage import _confined_storage_path, _observation_storage_day
+from .storage import (
+    _confined_storage_path,
+    _observation_storage_day,
+)
 
 RESOURCE_PRESSURE_RETRY_SECONDS = 1.0
 RECORDER_DATA_TRANSACTION_INODES = 32
@@ -110,6 +121,9 @@ _STORAGE_EXHAUSTION_ERRNOS = frozenset(
     for code in (getattr(errno, name, None) for name in ("ENOSPC", "EDQUOT"))
     if code is not None
 )
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _is_storage_exhaustion(exc: BaseException) -> bool:
@@ -179,10 +193,11 @@ def _json_atomic_size(payload: object) -> int:
 def _compact_json(payload: object) -> bytes:
     return (
         json.dumps(
-            payload,
+            json_safe(payload),
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
+            allow_nan=False,
         )
         + "\n"
     ).encode("utf-8")
@@ -261,6 +276,11 @@ def _raw_manifest_size(
             "received_at": batch.observations[0].get("received_at"),
             "raw_sha256": raw_sha256,
             "raw_file": str(raw_path),
+            # The longest codec name decode_xml_payload can record (M1).
+            "raw_encoding": "x" * 32,
+            # Upper bounds for the fields the remediation added (D1, E7).
+            "raw_decode_errors": "replace",
+            "decoded_sha256": "x" * 64,
         }
     )
 
@@ -327,6 +347,11 @@ def _frontier_sizes(
             "next_sequence": int(batch.header.next_sequence),
             "observation_count": len(batch.observations),
             "raw_sha256": raw_sha256,
+            # Fields the recovery pointer gained with M1, D1 and E7, as upper bounds.
+            "raw_encoding": "x" * 32,
+            "raw_decode_errors": "replace",
+            "decoded_sha256": "x" * 64,
+            "received_at": batch.observations[0].get("received_at"),
             "day": day,
             "manifest_name": manifest_name,
             "updated_at": _utc_now(),
@@ -579,7 +604,7 @@ class RecorderResourceGuard:
         completion: bool,
         raw_sha256: str | None = None,
     ) -> tuple[_Requirement, _Requirement]:
-        digest = raw_sha256 or sha256((xml_text or "").encode("utf-8")).hexdigest()
+        digest = raw_sha256 or archive_payload(xml_text or "").sha256
         pending_bytes, clear_bytes = _frontier_sizes(
             self._store,
             source_name=source_name,
@@ -851,6 +876,19 @@ def _apply_pause_status(
     assessment = pause.assessment
     with runtime.lock:
         source = runtime.source_status.setdefault(source_name, {"base_url": base_url})
+        previous = source.get("resource_admission") or {}
+        if previous.get("state") != "paused" or previous.get("code") != pause.code:
+            # M6: the pause used to be visible only in the status payload.
+            _LOGGER.warning(
+                "[%s] capture paused by local resource pressure (%s, level %s): %s free bytes, "
+                "%s free inodes; retrying every %s s. Primary evidence is retained.",
+                source_name,
+                pause.code,
+                assessment.level.name.lower(),
+                assessment.effective_free_bytes,
+                assessment.effective_free_inodes,
+                RESOURCE_PRESSURE_RETRY_SECONDS,
+            )
         source.update(
             {
                 "base_url": base_url,

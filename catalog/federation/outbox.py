@@ -7,7 +7,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -661,13 +661,25 @@ class SQLiteOutbox:
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database, timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute("PRAGMA busy_timeout=30000")
-        connection.execute("PRAGMA synchronous=FULL")
-        connection.execute("PRAGMA wal_autocheckpoint=100")
-        connection.execute("PRAGMA journal_size_limit=1048576")
-        return connection
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA busy_timeout=30000")
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("PRAGMA wal_autocheckpoint=100")
+            connection.execute("PRAGMA journal_size_limit=1048576")
+            return connection
+        except BaseException:
+            # No caller owns the connection until setup succeeds.
+            connection.close()
+            raise
+
+    @contextmanager
+    def _managed_connection(self) -> Iterator[sqlite3.Connection]:
+        # SQLite's context manager resolves the transaction but leaves the
+        # connection open. Exit it before closing on both success and error.
+        with closing(self._connect()) as db, db:
+            yield db
 
     def initialize(self) -> None:
         """Reconcile the schema under the same bounded startup admission."""
@@ -748,7 +760,7 @@ class SQLiteOutbox:
                 finally:
                     read_guard.close()
             return
-        with self._connect() as db:
+        with self._managed_connection() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(f"""
                 CREATE TABLE IF NOT EXISTS outbox_schema (
@@ -1028,7 +1040,7 @@ class SQLiteOutbox:
         now: datetime,
     ) -> tuple[OutboxEntry, bool]:
         timestamp = _time(now)
-        with self._connect() as db:
+        with self._managed_connection() as db:
                 db.execute("BEGIN IMMEDIATE")
                 try:
                     cursor = db.execute(
@@ -1100,7 +1112,7 @@ class SQLiteOutbox:
                     raise
 
     def prepared(self) -> tuple[OutboxEntry, ...]:
-        with self._connect() as db:
+        with self._managed_connection() as db:
             return tuple(
                 self._decode(row)
                 for row in db.execute(
@@ -1111,7 +1123,7 @@ class SQLiteOutbox:
     @_admit_mutation(bytes_required=_OUTBOX_MUTATION_FIXED_BYTES)
     def activate(self, outbox_id: int, *, now: datetime) -> OutboxEntry:
         """Atomically make a prepared intent deliverable; safe to repeat."""
-        with self._connect() as db:
+        with self._managed_connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT state FROM outbox WHERE outbox_id=?", (outbox_id,)
@@ -1137,7 +1149,7 @@ class SQLiteOutbox:
             query += " AND next_attempt_at<=?"
             args = (_time(now),)
         query += " ORDER BY next_attempt_at,outbox_id"
-        with self._connect() as db:
+        with self._managed_connection() as db:
             return tuple(self._decode(row) for row in db.execute(query, args))
 
     def pending_summary(
@@ -1176,7 +1188,7 @@ class SQLiteOutbox:
               AND destination_id=?
               AND schema_id=?
         """
-        with self._connect() as db:
+        with self._managed_connection() as db:
             row = db.execute(
                 query,
                 (session_id, destination_id, schema_id),
@@ -1214,7 +1226,7 @@ class SQLiteOutbox:
             query += " AND next_attempt_at<=?"
             args.append(_time(now))
         query += " LIMIT 1"
-        with self._connect() as db:
+        with self._managed_connection() as db:
             return db.execute(query, args).fetchone() is not None
 
     def pending_for_delivery(
@@ -1286,7 +1298,7 @@ class SQLiteOutbox:
             where += " AND destination_id=?"
             args.append(destination_id)
 
-        with self._connect() as db:
+        with self._managed_connection() as db:
             ordering_group_count = int(
                 db.execute(
                     f"SELECT COUNT(*) FROM ("
@@ -1333,7 +1345,7 @@ class SQLiteOutbox:
         return tuple(self._decode(row) for row in rows)
 
     def get(self, outbox_id: int) -> OutboxEntry | None:
-        with self._connect() as db:
+        with self._managed_connection() as db:
             row = db.execute(
                 "SELECT * FROM outbox WHERE outbox_id=?", (outbox_id,)
             ).fetchone()
@@ -1343,7 +1355,7 @@ class SQLiteOutbox:
         bytes_required=_OUTBOX_MUTATION_FIXED_BYTES + MAX_PAYLOAD_BYTES,
     )
     def acknowledge(self, outbox_id: int, *, now: datetime) -> OutboxEntry:
-        with self._connect() as db:
+        with self._managed_connection() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 row = db.execute(
@@ -1445,7 +1457,7 @@ class SQLiteOutbox:
                 "must be a positive integer",
             )
         bounded_limit = min(limit, MAX_COMPACTION_BATCH)
-        with self._connect() as db:
+        with self._managed_connection() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 rows = db.execute(
@@ -1490,7 +1502,7 @@ class SQLiteOutbox:
                 "backoff bounds must be positive",
             )
         summary = str(error)[:MAX_ERROR_LENGTH]
-        with self._connect() as db:
+        with self._managed_connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT * FROM outbox WHERE outbox_id=?", (outbox_id,)
@@ -1572,7 +1584,7 @@ class SQLiteOutbox:
                 "must be bounded non-empty text when supplied",
             )
         stamp = _time(now)
-        with self._connect() as db:
+        with self._managed_connection() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 row = db.execute(
@@ -1630,7 +1642,7 @@ class SQLiteOutbox:
         """
 
         stamp = _time(now)
-        with self._connect() as db:
+        with self._managed_connection() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
                 row = db.execute(
@@ -1693,7 +1705,7 @@ class SQLiteOutbox:
                 query += f" AND {column}=?"
                 args.append(value)
         query += " ORDER BY outbox_id"
-        with self._connect() as db:
+        with self._managed_connection() as db:
             return tuple(self._decode(row) for row in db.execute(query, args))
 
     def retired_summary(
@@ -1730,7 +1742,7 @@ class SQLiteOutbox:
             if value is not None:
                 where += f" AND {column}=?"
                 args.append(value)
-        with self._connect() as db:
+        with self._managed_connection() as db:
             total = int(
                 db.execute(
                     "SELECT COUNT(*) AS total FROM outbox" + where, args

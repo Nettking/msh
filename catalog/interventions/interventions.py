@@ -29,6 +29,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from catalog.common.timestamps import parse_timestamp_series
+
 # Environment-specific input folder containing JSONL telemetry files.
 DATA_DIR = Path(r"C:\wsl\fcp\data")
 
@@ -96,7 +98,7 @@ def read_jsonl_selected(path: Path, keep_cols: list[str]) -> pd.DataFrame:
         return pd.DataFrame(columns=keep_cols)
 
     df = pd.DataFrame(rows)
-    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+    df["timestamp"] = parse_timestamp_series(df["timestamp"], context="interventions").array
     df = df.sort_values(["timestamp", "sequence"], kind="stable").reset_index(drop=True)
     return df
 

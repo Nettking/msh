@@ -40,6 +40,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from catalog.common.time_utils import utc_designator_as_offset
+
 from ..model import _slug
 
 #: MTConnect observation categories, as they appear on the stream document.
@@ -53,12 +55,14 @@ VALUE_TEXT = "text"
 VALUE_UNAVAILABLE = "unavailable"
 VALUE_EMPTY = "empty"
 
-#: Where ``observed_at`` came from. MTConnect requires a timestamp on every
-#: observation; ``batch`` records the rare document that omitted one, in which
-#: case the recorder's manifest ``received_at`` is used so the projection stays
-#: deterministic instead of reading a wall clock.
+#: Where ``observed_at`` came from. For missing or unreadable timestamps,
+#: ``batch`` identifies the manifest's recorded ``received_at``.
 TIMESTAMP_FROM_OBSERVATION = "observation"
 TIMESTAMP_FROM_BATCH = "batch"
+
+#: Attribute that keeps the text of an Agent timestamp the projection cannot read. The
+#: observation is then projected with the batch time, as one without a timestamp (PJ1).
+TIMESTAMP_INVALID_ATTRIBUTE = "timestamp_invalid"
 
 #: The MTConnect sentinel meaning "this data item currently has no value".
 UNAVAILABLE = "UNAVAILABLE"
@@ -99,7 +103,10 @@ def parse_timestamp(value: str) -> datetime:
     if not text:
         raise CanonicalObservationError("observation timestamp is empty")
     try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        # The storage contract's reading of the "Z" designator, a final lower-case
+        # "z" included (PJ1). Unlike that contract, a timestamp without an offset is
+        # read as UTC below.
+        parsed = datetime.fromisoformat(utc_designator_as_offset(text))
     except ValueError as exc:
         raise CanonicalObservationError(
             f"observation timestamp is not ISO-8601: {value!r}"
@@ -265,17 +272,26 @@ class CanonicalObservation:
         )
 
         declared_timestamp = attributes.get("timestamp")
-        if declared_timestamp and declared_timestamp.strip():
-            timestamp_text = declared_timestamp
-            timestamp_source = TIMESTAMP_FROM_OBSERVATION
-        elif fallback_timestamp and fallback_timestamp.strip():
-            timestamp_text = fallback_timestamp
-            timestamp_source = TIMESTAMP_FROM_BATCH
-        else:
-            raise CanonicalObservationError(
-                f"observation {sequence} has no timestamp and the batch supplies none"
-            )
-        moment = parse_timestamp(timestamp_text)
+        moment: datetime | None = None
+        timestamp_source = TIMESTAMP_FROM_BATCH
+        # Match capture's absent/empty rule. Nonempty whitespace is supplied
+        # but unreadable, so keep it as invalid text alongside the batch time.
+        if declared_timestamp:
+            try:
+                moment = parse_timestamp(declared_timestamp)
+            except CanonicalObservationError:
+                # PJ1: one unreadable Agent timestamp used to reject the whole batch,
+                # its valid observations included. The observation is projected as
+                # one without a timestamp, as publication does (E3), and keeps the text.
+                attributes[TIMESTAMP_INVALID_ATTRIBUTE] = declared_timestamp
+            else:
+                timestamp_source = TIMESTAMP_FROM_OBSERVATION
+        if moment is None:
+            if not (fallback_timestamp and fallback_timestamp.strip()):
+                raise CanonicalObservationError(
+                    f"observation {sequence} has no readable timestamp and the batch supplies none"
+                )
+            moment = parse_timestamp(fallback_timestamp)
 
         observation_type = str(record.get("observation_type") or "")
         if not observation_type:
