@@ -39,6 +39,17 @@ gap records. The wide views are conveniences.
   without one, except for an explicit list of single-value calls.
 - Recorder storage files a batch under the day of its first observation's Agent timestamp,
   or of its receive time when the Agent sent none, never under the clock day.
+- Wide rows (recorder and Federation mirror) carry `timestamp_missing: true` when the
+  Agent sent no timestamp; `timestamp` stays `null` and `received_at` is kept separately.
+  The canonical projection is the one representation that needs a time for every row: it
+  uses the batch receive time and marks the row `timestamp_source = "batch"`; consumers
+  that need machine time must keep only `timestamp_source = "observation"`.
+- Telemetry timestamp columns are parsed with `parse_timestamp_series` or
+  `coerce_timestamp_column`. Neither loses a row silently: every unusable value is counted
+  by reason (missing, malformed, naive-rejected, numeric), the first 20 keep their index
+  and original value in `attrs["timestamp_anomalies"]`, and one log line names the caller.
+  Original values are never logged. A guard test rejects `errors="coerce"` parsing
+  anywhere else, except single scalars and two calendar-date columns of day tables.
 
 ## Decoding (M1)
 
@@ -48,6 +59,15 @@ declaration, otherwise UTF-8. ISO-8859-1 is never assumed for `text/xml`. The ra
 keeps the received bytes and their encoding, and crash recovery identifies archived batches
 by the SHA-256 of those bytes. A raw manifest whose encoding is unknown, or does not decode
 the archived bytes, is a protocol error.
+
+Batch identity has one implementation, `catalog/mtconnect_recorder/archive_identity.py`.
+Storage, the recovery frontier, admission planning, replay and the canonical projection
+obtain it there, and Federation publication carries the manifest's `raw_sha256`. Archives
+written before M1 are UTF-8 re-encodings and keep their identity. If a crash leaves a raw
+archive without its manifest, recovery verifies the bytes against the recovery pointer and
+registers them instead of fetching the range again, so the range is neither archived twice
+nor lost after an Agent buffer rollover. Pointers written before this change lack the
+encoding and receipt time needed for that and keep the previous behaviour (fetch again).
 
 ## Values (M4)
 
@@ -90,6 +110,15 @@ The finite byte, element, depth, attribute and text limits are unchanged. When a
 exceeds a size limit the recorder halves the requested count; a sequence that exceeds the
 limits on its own is recorded as a gap with reason `recorder_ingress_limit`. An Agent that
 returns more sequences than requested is a protocol error and nothing is skipped.
+
+## Publication faults (H4)
+
+A fault in one source's archive quarantines that source: the cycle report says
+`degraded`, the log names the source, code and batch identity, other sources keep
+publishing, and the source is reconciled again after `quarantine_retry_seconds` (60 s)
+even without new capture. A systemic fault - the outbox, its backing resource, or a
+contract-level code - ends the cycle: the report says `failing` with the code, the log
+records it once per change of code, and the next cycle retries from durable state.
 
 ## Checkpoints (M2)
 
