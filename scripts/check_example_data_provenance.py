@@ -6,8 +6,18 @@ origin, classification, who classified it and when. The check binds a classifica
 exact content: if a file changes, its entry must be reviewed again. Symbolic links are
 rejected, because their targets are outside the check's control.
 
-Files listed in the register but absent from the checkout pass, because source archives
-deliberately leave some of them out.
+Verification policy:
+
+* Every registered file is verified byte for byte, on every platform: its SHA-256 must
+  equal the recorded value. No text normalisation is applied to research data or binary
+  files. ``.gitattributes`` marks ``example-data/**`` as ``-text`` so that Git never
+  converts their line endings; if a checkout or copy converted them anyway, the check
+  fails and says so.
+* Text normalisation is acceptable only for ``README.md`` and the register itself, which
+  are documentation and carry no digest.
+* A registered file may be absent from a source archive, because ``git archive`` leaves
+  some out. In a repository checkout, ``--require-present`` makes an absent registered
+  file an error.
 """
 
 from __future__ import annotations
@@ -104,7 +114,14 @@ def data_files(directory: Path) -> tuple[list[tuple[str, Path]], list[str]]:
     return sorted(files), problems
 
 
-def check(root: Path) -> list[str]:
+def _line_endings_converted(content: bytes, recorded: str) -> bool:
+    """Return whether ``content`` matches ``recorded`` once CRLF/LF conversion is undone."""
+    lf = content.replace(b"\r\n", b"\n")
+    candidates = {lf, lf.replace(b"\n", b"\r\n")} - {content}
+    return any(hashlib.sha256(candidate).hexdigest() == recorded for candidate in candidates)
+
+
+def check(root: Path, *, require_present: bool = False) -> list[str]:
     """Return a list of problems; an empty list means the directory is compliant."""
     directory = root / DIRECTORY
     if directory.is_symlink():
@@ -124,13 +141,28 @@ def check(root: Path) -> list[str]:
         if entry is None:
             problems.append(f"{DIRECTORY}/{key} has no entry in {REGISTER}")
         elif sha256_of(path) != entry.sha256:
-            problems.append(f"{DIRECTORY}/{key} does not match the SHA-256 recorded in {REGISTER}")
+            message = f"{DIRECTORY}/{key} does not match the SHA-256 recorded in {REGISTER}"
+            if _line_endings_converted(path.read_bytes(), entry.sha256):
+                message += (
+                    ": its line endings were converted; check it out without conversion"
+                    " (see .gitattributes)"
+                )
+            problems.append(message)
+    if require_present:
+        present = {key for key, _path in files}
+        problems.extend(
+            f"{DIRECTORY}/{key} is registered in {REGISTER} but missing"
+            for key in sorted(set(entries) - present)
+        )
     return problems
 
 
 def main(argv: list[str] | None = None) -> int:
-    root = Path(argv[0]) if argv else Path(__file__).resolve().parents[1]
-    problems = check(root)
+    arguments = list(argv or [])
+    require_present = "--require-present" in arguments
+    arguments = [argument for argument in arguments if argument != "--require-present"]
+    root = Path(arguments[0]) if arguments else Path(__file__).resolve().parents[1]
+    problems = check(root, require_present=require_present)
     for problem in problems:
         print(problem, file=sys.stderr)
     return 1 if problems else 0

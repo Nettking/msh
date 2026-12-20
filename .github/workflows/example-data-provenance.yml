@@ -28,4 +28,4 @@ jobs:
       - name: Test the provenance check
         run: python -m pytest -o addopts= -q scripts/tests/test_example_data_provenance.py
       - name: Require a provenance entry for every example-data file
-        run: python scripts/check_example_data_provenance.py
+        run: python scripts/check_example_data_provenance.py --require-present

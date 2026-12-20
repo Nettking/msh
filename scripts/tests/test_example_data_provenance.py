@@ -103,3 +103,56 @@ def test_example_data_is_never_line_ending_converted() -> None:
     lines = result.stdout.splitlines()
     assert len(lines) == len(paths)
     assert all(line.endswith(": text: unset") for line in lines)
+
+
+def test_lf_content_registered_and_checked_out_with_lf_passes(tmp_path: Path) -> None:
+    content = b'{"line": 1}\n{"line": 2}\n'
+    assert check(_directory(tmp_path, _row("lf.jsonl", content), {"lf.jsonl": content})) == []
+
+
+def test_crlf_conversion_of_registered_data_fails_and_says_why(tmp_path: Path) -> None:
+    content = b'{"line": 1}\n{"line": 2}\n'
+    converted = content.replace(b"\n", b"\r\n")
+    (problem,) = check(_directory(tmp_path, _row("lf.jsonl", content), {"lf.jsonl": converted}))
+    assert problem.startswith("example-data/lf.jsonl does not match the SHA-256")
+    assert "line endings were converted" in problem
+
+
+def test_data_that_genuinely_contains_crlf_is_verified_byte_for_byte(tmp_path: Path) -> None:
+    content = b"a,b\r\n1,2\r\n"
+    assert check(_directory(tmp_path, _row("crlf.csv", content), {"crlf.csv": content})) == []
+    (tmp_path / "lf").mkdir()
+    (problem,) = check(_directory(tmp_path / "lf", _row("crlf.csv", content), {"crlf.csv": content.replace(b"\r\n", b"\n")}))
+    assert "line endings were converted" in problem
+
+
+def test_binary_files_are_verified_byte_for_byte(tmp_path: Path) -> None:
+    image = bytes(range(256)) * 4
+    assert check(_directory(tmp_path, _row("plot.png", image), {"plot.png": image})) == []
+    flipped = image[:100] + bytes([image[100] ^ 1]) + image[101:]
+    (tmp_path / "flipped").mkdir()
+    (problem,) = check(_directory(tmp_path / "flipped", _row("plot.png", image), {"plot.png": flipped}))
+    assert problem == "example-data/plot.png does not match the SHA-256 recorded in PROVENANCE.md"
+
+
+def test_deeply_nested_files_are_checked(tmp_path: Path) -> None:
+    content = b"{}\n"
+    root = _directory(tmp_path, _row("a/b/c/d/sample.jsonl", content), {})
+    deep = root / "example-data" / "a" / "b" / "c" / "d"
+    deep.mkdir(parents=True)
+    (deep / "sample.jsonl").write_bytes(content)
+    (deep / "unregistered.csv").write_bytes(b"x\n")
+    assert check(root) == ["example-data/a/b/c/d/unregistered.csv has no entry in PROVENANCE.md"]
+
+
+def test_missing_registered_file_is_an_error_only_when_presence_is_required(tmp_path: Path) -> None:
+    root = _directory(tmp_path, _row("sample.jsonl", b"{}\n"), {})
+    assert check(root) == []
+    assert check(root, require_present=True) == [
+        "example-data/sample.jsonl is registered in PROVENANCE.md but missing"
+    ]
+
+
+def test_register_keys_use_forward_slashes_on_every_platform(tmp_path: Path) -> None:
+    problems = check(_directory(tmp_path, _row("a\\b.jsonl", b"{}\n"), {}))
+    assert any("file must be a relative path inside example-data/" in problem for problem in problems)
