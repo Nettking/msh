@@ -278,6 +278,9 @@ def _raw_manifest_size(
             "raw_file": str(raw_path),
             # The longest codec name decode_xml_payload can record (M1).
             "raw_encoding": "x" * 32,
+            # Upper bounds for the fields the remediation added (D1, E7).
+            "raw_decode_errors": "replace",
+            "decoded_sha256": "x" * 64,
         }
     )
 
@@ -344,6 +347,11 @@ def _frontier_sizes(
             "next_sequence": int(batch.header.next_sequence),
             "observation_count": len(batch.observations),
             "raw_sha256": raw_sha256,
+            # Fields the recovery pointer gained with M1, D1 and E7, as upper bounds.
+            "raw_encoding": "x" * 32,
+            "raw_decode_errors": "replace",
+            "decoded_sha256": "x" * 64,
+            "received_at": batch.observations[0].get("received_at"),
             "day": day,
             "manifest_name": manifest_name,
             "updated_at": _utc_now(),
