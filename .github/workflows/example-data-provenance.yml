@@ -20,6 +20,21 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/data/
+            !/results/
+            !/example-data/
+            /example-data/*.md
+            !/test-evidence/
+            !/.kiro/
+            !/docs/implementation/digital_twin_from_recorder_data.md
+      - name: Check publication workspace and memory reserve
+        shell: bash
+        run: bash scripts/ci_publication_guard.sh
       - uses: ./.github/actions/self-hosted-python
         with:
           python-version: "3.12"
@@ -27,5 +42,5 @@ jobs:
         run: python -m pip install pytest==9.1.1
       - name: Test the provenance check
         run: python -m pytest -o addopts= -q scripts/tests/test_example_data_provenance.py
-      - name: Require a provenance entry for every example-data file
-        run: python scripts/check_example_data_provenance.py --require-present
+      - name: Check sparse inventory and classification against the verified source
+        run: python scripts/ci_publication_inventory.py
