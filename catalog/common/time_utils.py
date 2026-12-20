@@ -63,7 +63,9 @@ def parse_iso_timestamp(timestamp: str | None, *, allow_z_suffix: bool = False) 
     if not value:
         return None
 
-    if allow_z_suffix and value.endswith("Z"):
+    if len(value) > 10 and value[10] == "t":
+        value = value[:10] + "T" + value[11:]  # RFC 3339 section 5.6 allows lower case
+    if allow_z_suffix and value[-1:] in ("Z", "z"):
         value = value[:-1] + "+00:00"
 
     try:

@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from catalog.common.data_loading import iter_jsonl_files, iter_jsonl_records
+from catalog.common.timestamps import parse_timestamp_series
 
 MIN_INTERVAL_SECONDS = 0.1
 MAX_INTERVAL_SECONDS = 30.0
@@ -333,9 +334,9 @@ class DigitalTwinService:
         frame = pd.DataFrame.from_records(records, columns=columns)
         if not frame.empty:
             frame["machine_id"] = frame["machine_id"].astype("string").str.strip()
-            frame["timestamp"] = pd.to_datetime(
-                frame["timestamp"], format="mixed", errors="coerce", utc=True
-            )
+            frame["timestamp"] = parse_timestamp_series(
+                frame["timestamp"], context="digital twin snapshot"
+            ).array
             frame["Srpm"] = pd.to_numeric(frame["Srpm"], errors="coerce")
             frame["Sload"] = pd.to_numeric(frame["Sload"], errors="coerce")
             frame = frame.dropna(subset=["machine_id", "timestamp"])

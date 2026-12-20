@@ -11,8 +11,16 @@ from typing import Any
 
 import pandas as pd
 
-from catalog.common.state_inference import extract_intervention_candidates, infer_states_for_machine
-from catalog.common.telemetry_cache import CacheStatus, TelemetryCache, cached_cache_status
+from catalog.common.state_inference import (
+    extract_intervention_candidates,
+    infer_states_for_machine,
+)
+from catalog.common.telemetry_cache import (
+    CacheStatus,
+    TelemetryCache,
+    cached_cache_status,
+)
+from catalog.common.timestamps import coerce_timestamp_column
 
 from .catalog_service import ArtifactCatalog
 
@@ -222,8 +230,7 @@ def _prepare_machine_frame(rows: list[dict[str, Any]], *, machine_name: str) -> 
     frame = pd.DataFrame(rows)
     if "timestamp" not in frame.columns and "source_timestamp" in frame.columns:
         frame["timestamp"] = frame["source_timestamp"]
-    frame["timestamp"] = pd.to_datetime(frame.get("timestamp"), format="ISO8601", errors="coerce", utc=True)
-    frame = frame.dropna(subset=["timestamp"]).sort_values("timestamp")
+    frame = coerce_timestamp_column(frame, "timestamp", context=f"live view {machine_name}").sort_values("timestamp")
 
     for col in NUMERIC_HINT_COLUMNS:
         if col in frame.columns:

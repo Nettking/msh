@@ -7,7 +7,11 @@ from pathlib import Path
 import pandas as pd
 
 from catalog.common.data_loading import load_jsonl_dataframe
-from catalog.common.state_inference import StateInferenceConfig, infer_states_for_machine, rows_to_state_intervals
+from catalog.common.state_inference import (
+    StateInferenceConfig,
+    infer_states_for_machine,
+    rows_to_state_intervals,
+)
 from catalog.common.telemetry_prep import (
     add_date_column,
     add_machine_id_column,
@@ -16,6 +20,7 @@ from catalog.common.telemetry_prep import (
     replace_unavailable,
     to_numeric,
 )
+from catalog.common.timestamps import coerce_timestamp_column
 
 TIMELINE_COLUMNS = [
     "timestamp",
@@ -72,8 +77,7 @@ def _ensure_timeline_columns(df: pd.DataFrame) -> pd.DataFrame:
         if col not in normalized.columns:
             normalized[col] = pd.NA
     normalized = normalized[TIMELINE_COLUMNS].copy()
-    normalized["timestamp"] = pd.to_datetime(normalized["timestamp"], format="ISO8601", errors="coerce", utc=True)
-    normalized = normalized[normalized["timestamp"].notna()].sort_values("timestamp")
+    normalized = coerce_timestamp_column(normalized, "timestamp", context="timeline export").sort_values("timestamp")
     normalized["date"] = pd.to_datetime(normalized["date"], format="ISO8601", errors="coerce").dt.date.fillna(
         normalized["timestamp"].dt.date
     )

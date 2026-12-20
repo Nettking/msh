@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import json
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+
+from catalog.common.timestamps import parse_timestamp_series
 
 SUPPORTED_SUFFIXES = {".csv", ".parquet", ".pq", ".jsonl", ".json"}
 REQUIRED_PLAYBACK_COLUMNS = {"timestamp", "machine_id", "state"}
@@ -345,7 +347,7 @@ def _build_artifact(path: Path, source_dir: str, roots: list[str]) -> DataArtifa
     timestamp_max = None
     day_count = None
     if "timestamp" in frame.columns and not frame.empty:
-        ts = pd.to_datetime(frame["timestamp"], format="ISO8601", errors="coerce", utc=True)
+        ts = parse_timestamp_series(frame["timestamp"], context=f"artifact {path.name}")
         if ts.notna().any():
             timestamp_min = str(ts.min())
             timestamp_max = str(ts.max())

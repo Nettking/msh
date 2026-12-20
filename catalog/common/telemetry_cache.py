@@ -29,6 +29,7 @@ from catalog.common.managed_temporary import (
     ManagedTemporaryRoot,
     scavenge_managed_temporary_root,
 )
+from catalog.common.timestamps import parse_timestamp_series
 from catalog.federation.host_resources import ProcessResourceAdmission
 from catalog.federation.process_resource_admission import PROCESS_RESOURCE_ADMISSION
 
@@ -507,7 +508,7 @@ def _coerce_telemetry_frame(frame: pd.DataFrame) -> pd.DataFrame:
         if field not in frame.columns:
             frame[field] = pd.NA
     frame = frame.loc[:, list(TELEMETRY_FIELDS)].copy()
-    frame["timestamp"] = pd.to_datetime(frame["timestamp"], format="ISO8601", errors="coerce", utc=True)
+    frame["timestamp"] = parse_timestamp_series(frame["timestamp"], context="telemetry cache").array
     for field in STRING_FIELDS:
         frame[field] = frame[field].astype("string")
     for field in NUMERIC_FIELDS:

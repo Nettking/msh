@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -33,6 +34,8 @@ from catalog.common.time_utils import (
     parse_timestamp_to_date,
 )
 from catalog.runner.session_store import filter_signature, write_session_metadata
+
+LOGGER = logging.getLogger(__name__)
 
 # Versioned JSON cache used for date discovery and conservative file pruning.
 DATA_INDEX_VERSION = 2
@@ -306,6 +309,7 @@ def _filter_data_by_date_range_unadmitted(
     )
 
     matched_records = 0
+    invalid_timestamp_records = 0
     written_files = 0
     opened_files = 0
     processed_files = 0
@@ -380,6 +384,7 @@ def _filter_data_by_date_range_unadmitted(
                         str(record.get("timestamp", ""))
                     )
                     if record_dt is None:
+                        invalid_timestamp_records += 1
                         continue
                     if record_dt.date() != start_date:
                         continue
@@ -395,6 +400,8 @@ def _filter_data_by_date_range_unadmitted(
                         emit(record)
                         matched_records += 1
                         file_matched += 1
+                    else:
+                        invalid_timestamp_records += 1
                     continue
 
                 if start_date <= record_date <= end_date:
@@ -448,6 +455,15 @@ def _filter_data_by_date_range_unadmitted(
         force=True,
     )
 
+    if invalid_timestamp_records:
+        # H5: records left out because their timestamp is missing or unreadable are
+        # counted; they are not part of any date window.
+        LOGGER.warning(
+            "left out %d record(s) without a valid timestamp while filtering %s to %s",
+            invalid_timestamp_records,
+            start_date,
+            end_date,
+        )
     return matched_records, written_files
 
 

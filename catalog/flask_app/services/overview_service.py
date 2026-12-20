@@ -6,8 +6,13 @@ from typing import Any
 
 import pandas as pd
 
+from catalog.common.timestamps import parse_timestamp_series
 from catalog.orchestrator.pipeline import get_runtime_manager
-from catalog.runner.playback import PLAYBACK_EXPORT_FILE, playback_readiness, session_playback_export_dir
+from catalog.runner.playback import (
+    PLAYBACK_EXPORT_FILE,
+    playback_readiness,
+    session_playback_export_dir,
+)
 from catalog.runner.session_store import list_sessions
 
 from .catalog_service import ArtifactCatalog, ScanSnapshot
@@ -301,7 +306,7 @@ def _latest_known_timestamp(artifacts: list[dict[str, Any]]) -> str | None:
     candidates = [item.get("timestamp_max") for item in artifacts if item.get("timestamp_max")]
     if not candidates:
         return None
-    parsed = pd.to_datetime(candidates, format="ISO8601", errors="coerce", utc=True)
+    parsed = parse_timestamp_series(candidates, context="overview latest timestamp")
     parsed = parsed[parsed.notna()]
     if parsed.empty:
         return None

@@ -21,12 +21,15 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import logging
 import os
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 from catalog.common.time_utils import parse_iso_timestamp
+
+LOGGER = logging.getLogger(__name__)
 
 _INCOMPLETE_IMPORT_MARKER = ".fcp-importing"
 
@@ -285,23 +288,36 @@ def iter_records_with_parsed_timestamps(
     - It mutates each yielded record in-place by replacing
       ``record[timestamp_key]`` with a ``datetime``.
     """
-    for file_path, record in iter_records_in_dir(
-        data_dir,
-        recursive=recursive,
-        on_malformed_json=on_malformed_json,
-    ):
-        raw_timestamp = record.get(timestamp_key)
-        parsed_timestamp = parse_iso_timestamp(
-            raw_timestamp,
-            allow_z_suffix=allow_z_suffix,
-        )
-        if parsed_timestamp is None:
-            if on_invalid_timestamp is not None:
-                on_invalid_timestamp(file_path, raw_timestamp)
-            continue
+    skipped = 0
+    try:
+        for file_path, record in iter_records_in_dir(
+            data_dir,
+            recursive=recursive,
+            on_malformed_json=on_malformed_json,
+        ):
+            raw_timestamp = record.get(timestamp_key)
+            parsed_timestamp = parse_iso_timestamp(
+                raw_timestamp,
+                allow_z_suffix=allow_z_suffix,
+            )
+            if parsed_timestamp is None:
+                skipped += 1
+                if on_invalid_timestamp is not None:
+                    on_invalid_timestamp(file_path, raw_timestamp)
+                continue
 
-        record[timestamp_key] = parsed_timestamp
-        yield file_path, record
+            record[timestamp_key] = parsed_timestamp
+            yield file_path, record
+    finally:
+        if skipped:
+            # H5: skipped records are counted even when no callback is supplied.
+            LOGGER.log(
+                logging.INFO if on_invalid_timestamp is not None else logging.WARNING,
+                "skipped %d record(s) without a valid %r timestamp under %s",
+                skipped,
+                timestamp_key,
+                data_dir,
+            )
 
 
 def load_jsonl_dataframe(

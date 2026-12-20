@@ -39,6 +39,7 @@ from catalog.common.telemetry_prep import (
     replace_unavailable,
     to_numeric,
 )
+from catalog.common.timestamps import parse_timestamp_series
 
 # Folder containing input JSONL files.
 FOLDER = Path("./data")
@@ -135,7 +136,7 @@ def dataset_audit(df):
         return result
 
     df = df.copy()
-    df["timestamp"] = pd.to_datetime(df["timestamp"], format="ISO8601", errors="coerce", utc=True)
+    df["timestamp"] = parse_timestamp_series(df["timestamp"], context="dataset audit").array
     result["timestamp_ok"] = df["timestamp"].notna().all()
 
     df = prepare_timestamp_column(df, time_col="timestamp", drop_invalid=False, sort=True, reset_index=True)

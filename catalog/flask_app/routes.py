@@ -14,6 +14,7 @@ from flask import (
 )
 
 from catalog.common.telemetry_cache import TelemetryCache, cached_cache_status
+from catalog.common.timestamps import coerce_timestamp_column, parse_timestamp_series
 from catalog.orchestrator.pipeline import get_runtime_manager
 from catalog.runner.session_store import list_sessions
 
@@ -255,7 +256,7 @@ def _load_telemetry_cache_exploration_frame(window_start: str, window_end: str) 
 
 
 def _serialize_playback_timestamp(series: pd.Series) -> pd.Series:
-    parsed = pd.to_datetime(series, format="ISO8601", errors="coerce", utc=True)
+    parsed = parse_timestamp_series(series, context="playback serialisation")
     return parsed.dt.strftime("%Y-%m-%dT%H:%M:%S.%f").str.slice(stop=-3) + "Z"
 
 
@@ -491,8 +492,7 @@ def playback():
                     signal_columns = default_live_signal_columns(rows)
                     field_groups = playback_field_groups([col for col in payload_frame.columns if col != "timestamp"])
                     timeline = rows.copy()
-                    timeline["timestamp"] = pd.to_datetime(timeline["timestamp"], format="ISO8601", errors="coerce", utc=True)
-                    timeline = timeline.dropna(subset=["timestamp"])
+                    timeline = coerce_timestamp_column(timeline, "timestamp", context="playback timeline")
                     if not timeline.empty:
                         timeline["bucket"] = timeline["timestamp"].dt.floor("min")
                         grouped = timeline.groupby("bucket").size().reset_index(name="count")

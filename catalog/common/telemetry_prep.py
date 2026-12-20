@@ -13,7 +13,10 @@ from collections.abc import Sequence
 import numpy as np
 import pandas as pd
 
-from catalog.common.timestamps import NaivePolicy, parse_timestamps
+from catalog.common.timestamps import (
+    NaivePolicy,
+    coerce_timestamp_column,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -50,21 +53,11 @@ def prepare_timestamp_column(
     parse report, including the number of rows dropped, is stored in
     ``result.attrs["timestamp_parse"]``, and dropped rows are logged.
     """
-    prepared = df.copy()
-    parsed, report = parse_timestamps(prepared[time_col], naive=naive)
-    prepared[time_col] = parsed
-    summary = report.as_dict()
-    summary["dropped_rows"] = 0
-
-    if drop_invalid:
-        keep = prepared[time_col].notna()
-        summary["dropped_rows"] = int((~keep).sum())
-        prepared = prepared[keep].copy()
-        if summary["dropped_rows"]:
-            LOGGER.warning(
-                "dropped %d of %d rows without a valid %r timestamp",
-                summary["dropped_rows"], report.total, time_col,
-            )
+    prepared = coerce_timestamp_column(
+        df, time_col, context=f"{time_col!r} column", drop=drop_invalid, naive=naive
+    )
+    summary = prepared.attrs["timestamp_parse"]
+    anomalies = prepared.attrs["timestamp_anomalies"]
 
     if sort:
         prepared = prepared.sort_values(time_col, kind="stable")
@@ -73,6 +66,7 @@ def prepare_timestamp_column(
         prepared = prepared.reset_index(drop=True)
 
     prepared.attrs["timestamp_parse"] = summary
+    prepared.attrs["timestamp_anomalies"] = anomalies
     return prepared
 
 
