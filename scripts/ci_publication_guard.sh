@@ -9,10 +9,14 @@ if [[ -n "$(find example-data -type f ! -name '*.md' -print -quit)" ]]; then
   exit 1
 fi
 
-# Leave two GiB available plus two GiB of admission headroom for this job.
-floor=4096
+# Require the 2 GiB reserve on each OS. Physical hosts need 2 GiB extra.
+# A WSL guest shares host RAM and can have a smaller VM ceiling. Require
+# 768 MiB of additional guest headroom AND the full Windows host check.
+reserve=2048
+host_minimum=$((reserve + 2048))
+guest_minimum=$((reserve + 768))
 check_available() {
-  local mib="$1"
+  local mib="$1" floor="${3:-$host_minimum}"
   if ! [[ "$mib" =~ ^[0-9]+$ ]]; then
     echo "Cannot read available memory for ${2:-runner}" >&2
     return 1
@@ -36,8 +40,13 @@ case "${RUNNER_OS:?}" in
     awk '/^MemTotal:/ {print "Linux capacity (MiB)", int($2/1024)}' /proc/meminfo
     # WSL has a separate guest limit. Check both budgets before admission.
     refused=0
-    check_available "$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo)" Linux || refused=1
-    if grep -qi microsoft /proc/sys/kernel/osrelease; then check_windows || refused=1; fi
+    available=$(awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo)
+    if grep -qi microsoft /proc/sys/kernel/osrelease; then
+      check_available "$available" Linux "$guest_minimum" || refused=1
+      check_windows || refused=1
+    else
+      check_available "$available" Linux || refused=1
+    fi
     if (( refused )); then exit 1; fi
     ;;
   Windows) check_windows ;;
