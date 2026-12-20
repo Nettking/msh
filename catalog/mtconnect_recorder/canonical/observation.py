@@ -55,10 +55,8 @@ VALUE_TEXT = "text"
 VALUE_UNAVAILABLE = "unavailable"
 VALUE_EMPTY = "empty"
 
-#: Where ``observed_at`` came from. MTConnect requires a timestamp on every
-#: observation; ``batch`` records the rare document that omitted one, in which
-#: case the recorder's manifest ``received_at`` is used so the projection stays
-#: deterministic instead of reading a wall clock.
+#: Where ``observed_at`` came from. For missing or unreadable timestamps,
+#: ``batch`` identifies the manifest's recorded ``received_at``.
 TIMESTAMP_FROM_OBSERVATION = "observation"
 TIMESTAMP_FROM_BATCH = "batch"
 
@@ -276,7 +274,9 @@ class CanonicalObservation:
         declared_timestamp = attributes.get("timestamp")
         moment: datetime | None = None
         timestamp_source = TIMESTAMP_FROM_BATCH
-        if declared_timestamp and declared_timestamp.strip():
+        # Match capture's absent/empty rule. Nonempty whitespace is supplied
+        # but unreadable, so keep it as invalid text alongside the batch time.
+        if declared_timestamp:
             try:
                 moment = parse_timestamp(declared_timestamp)
             except CanonicalObservationError:

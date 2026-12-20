@@ -20,10 +20,12 @@ gap records. The wide views are conveniences.
 
 ## Timestamps (H5, L1)
 
-- `timestamp` is the Agent's observation time, ISO 8601 / RFC 3339, UTC. If the Agent
-  sent none, `timestamp` is `null` and `timestamp_missing` is `true`; the receive time is
-  never substituted. Federation accepts a `null` timestamp only together with
-  `timestamp_missing: true`.
+- `timestamp` is the Agent's observation time. An absent or empty XML timestamp
+  produces `timestamp: null` and `timestamp_missing: true` in the detailed record.
+  The recorder keeps `received_at` separate. Federation requires the same flag
+  for a null timestamp.
+- Nonempty whitespace is supplied but unreadable (PJ1). The detailed record
+  retains the text as parsed from XML. Publication marks it invalid as below.
 - An Agent timestamp that the storage contract cannot read (not RFC 3339, or without an
   offset) stays in the local files as sent. Publication sends it as missing
   (`timestamp: null`, `timestamp_missing: true`) and keeps the text in
@@ -52,10 +54,16 @@ gap records. The wide views are conveniences.
 - Recorder storage files a batch under the day of its first observation's Agent timestamp,
   or of its receive time when the Agent sent none, never under the clock day.
 - Wide rows (recorder and Federation mirror) carry `timestamp_missing: true` when the
-  Agent sent no timestamp; `timestamp` stays `null` and `received_at` is kept separately.
-  The canonical projection is the one representation that needs a time for every row: it
-  uses the batch receive time and marks the row `timestamp_source = "batch"`; consumers
-  that need machine time must keep only `timestamp_source = "observation"`.
+  Agent sent no timestamp. The timestamp stays null and receipt time stays separate.
+- The canonical projection uses `timestamp_source = "observation"` for a readable
+  Agent timestamp. Machine-time analyses must select those rows and check offsets
+  separately because the projection assumes UTC for an omitted offset.
+- For absent, empty or unreadable timestamps, the projection uses the manifest's
+  recorded `received_at` and `timestamp_source = "batch"`. Only unreadable nonempty
+  input sets `attributes.timestamp_invalid`, preserving the XML attribute text,
+  including whitespace. If a needed receipt time is unusable, projection rejects
+  that batch. Previously projected batches are skipped on replay. For consistent
+  whitespace markers across versions, build a fresh projection in a separate store.
 - Telemetry timestamp columns are parsed with `parse_timestamp_series` or
   `coerce_timestamp_column`. Neither loses a row silently: every unusable value is counted
   by reason (missing, malformed, naive-rejected, numeric), the first 20 keep their index
