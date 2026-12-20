@@ -30,6 +30,12 @@ runs. Nothing is deleted: the local archive keeps the batch, the row keeps its i
 it is not enqueued again, and publication health reports the withdrawal (``degraded``)
 until it is reinstated. ``reinstate`` returns a withdrawn row to delivery.
 
+Before confirming either change, pause all publishers for this outbox and let
+in-flight delivery attempts finish. A withdrawal cannot cancel a request already
+sent. Storage may commit while the local row stays retired and the delivery cycle
+fails with ``outbox-retired``. If the outcome is uncertain, verify the batch's
+identity and content hash at storage before changing the row or resuming delivery.
+
 Without ``--yes``, ``retire`` and ``reinstate`` only show what they would do, read-only.
 With ``--yes`` they write to the outbox, which the recorder's free-space admission guards:
 below its floor they are refused with a message. Keep the output local.
