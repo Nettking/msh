@@ -13,7 +13,7 @@ from catalog.federation.outbox import OutboxState, SQLiteOutbox
 from catalog.federation.tests.test_outbox_resource_admission import _admission
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
-ROUTE = dict(session_id="session", destination_id="storage", schema_id="test")
+ROUTE = {"session_id": "session", "destination_id": "storage", "schema_id": "test"}
 
 
 @pytest.fixture
